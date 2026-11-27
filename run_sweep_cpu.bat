@@ -1,12 +1,12 @@
 @echo off
 rem CPU-only sweep: scenes x resolutions x OpenMP thread counts, then a tile-size sweep.
-rem Run from the zbuffer-cuda-poc folder. Results go to results_cpu.csv.
+rem Run from the project folder. Results go to results_cpu.csv.
 setlocal
-set EXE=build\Release\zbuffer_bench.exe
+set EXE=build\zbuffer_bench.exe
 set CSV=results_cpu.csv
 set OUT=output_cpu
-set BUNNY=..\models\bunny\reconstruction\bun_zipper.ply
-set DRAGON=..\models\dragon_recon\dragon_vrip.ply
+set BUNNY=models\bunny\reconstruction\bun_zipper.ply
+set DRAGON=models\dragon_recon\dragon_vrip.ply
 
 if not exist %EXE% (
     echo Build first: %EXE% not found

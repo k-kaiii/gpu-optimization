@@ -39,7 +39,7 @@ struct Options {
     int layers = 16;
     int width = 1280, height = 720;
     int gpuIterations = 20;
-    int cpuIterations = 3;
+    int cpuIterations = 10;
     int cpuTileSize = 32;
     float yaw = 30.0f, pitch = 20.0f;
     bool yawSet = false;
@@ -60,7 +60,7 @@ void printUsage() {
         "  --layers N           layers: N full-screen quads, back to front (default 16)\n"
         "  --res WxH            resolution (default 1280x720)\n"
         "  --iters N            timed GPU frames after warm-up, median reported (default 20)\n"
-        "  --cpu-iters N        timed CPU frames, median reported (default 3)\n"
+        "  --cpu-iters N        timed CPU frames, median reported (default 10)\n"
         "  --cpu-tile N         OpenMP tile size in pixels (default 32)\n"
         "  --yaw DEG --pitch DEG  model rotation (layers default to 0 0)\n"
         "  --no-cull            keep back faces\n"
@@ -136,6 +136,7 @@ double medianOf(std::vector<double> values) {
 template <typename Function>
 double timeCpuMedianMs(int iterations, Function&& function) {
     std::vector<double> samples;
+    function();  // warm-up
     for (int i = 0; i < iterations; ++i) {
         auto t0 = std::chrono::steady_clock::now();
         function();
@@ -192,10 +193,15 @@ struct ResultRow {
     double frameMs = 0, binMs = 0, rasterMs = 0, resolveMs = 0;
     uint64_t mismatches = 0;
     bool checked = false;
-    // GPU rows only.
     bool isGpu = false;
-    double clearMs = 0, uploadMs = 0, downloadMs = 0;
+    double clearMs = 0;                    // time to reset the buffers
+    double uploadMs = 0, downloadMs = 0;   // transfers, stay 0 on CPU rows
 };
+
+// Median of per-stage samples, skipping the first one (the warm-up run).
+double medianAfterWarmup(const std::vector<double>& samples) {
+    return medianOf(std::vector<double>(samples.begin() + 1, samples.end()));
+}
 
 // A text field for the CSV, quoted so commas inside a hardware name do not split it.
 std::string csvText(const std::string& text) {
@@ -273,25 +279,50 @@ int main(int argc, char** argv) {
         rasterizeCpuSingleThread(scene, packed, &stats);
         resolvePacked(packed, scene.colors, referenceIds, referenceImage, false);
     } else {
+        using Clock = std::chrono::steady_clock;
+        auto msSince = [](Clock::time_point t) {
+            return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+        };
+
         if (!o.skipCpuSingle) {
+            std::vector<double> clearS, rasterS, resolveS;
             cpuSingleMs = timeCpuMedianMs(o.cpuIterations, [&] {
-                rasterizeCpuSingleThread(scene, packed, &stats);
+                CpuStageTimes st;
+                rasterizeCpuSingleThread(scene, packed, &stats, &st);
+                const auto r0 = Clock::now();
                 resolvePacked(packed, scene.colors, referenceIds, referenceImage, false);
+                clearS.push_back(st.clearMs);
+                rasterS.push_back(st.rasterMs);
+                resolveS.push_back(msSince(r0));
             });
-            rows.push_back({"cpu_single_thread", cpuSingleMs, 0, 0, 0, 0, false});
+            ResultRow row{"cpu_single_thread", cpuSingleMs, 0, medianAfterWarmup(rasterS),
+                          medianAfterWarmup(resolveS), 0, false};
+            row.clearMs = medianAfterWarmup(clearS);
+            rows.push_back(row);
         }
 
+        std::vector<double> clearS, binS, rasterS, resolveS;
         cpuOpenMPMs = timeCpuMedianMs(o.cpuIterations, [&] {
-            rasterizeCpuOpenMP(scene, packed, o.cpuTileSize);
+            CpuStageTimes st;
+            rasterizeCpuOpenMP(scene, packed, o.cpuTileSize, &st);
+            const auto r0 = Clock::now();
             resolvePacked(packed, scene.colors, testIds, testImage, true);
+            clearS.push_back(st.clearMs);
+            binS.push_back(st.binMs);
+            rasterS.push_back(st.rasterMs);
+            resolveS.push_back(msSince(r0));
         });
+        ResultRow ompRow{"cpu_openmp", cpuOpenMPMs, medianAfterWarmup(binS), medianAfterWarmup(rasterS),
+                         medianAfterWarmup(resolveS), 0, false};
+        ompRow.clearMs = medianAfterWarmup(clearS);
         if (o.skipCpuSingle) {
             referenceIds = testIds;
             referenceImage = testImage;
-            rows.push_back({"cpu_openmp", cpuOpenMPMs, 0, 0, 0, 0, false});
         } else {
-            rows.push_back({"cpu_openmp", cpuOpenMPMs, 0, 0, 0, countMismatches(referenceIds, testIds), true});
+            ompRow.mismatches = countMismatches(referenceIds, testIds);
+            ompRow.checked = true;
         }
+        rows.push_back(ompRow);
     }
     writeBmp(prefix + "_cpu.bmp", referenceImage, o.width, o.height);
 
@@ -342,13 +373,12 @@ int main(int argc, char** argv) {
     std::printf("\n%-22s %10s %9s %9s %9s %9s %12s %12s %11s\n", "implementation", "frame ms", "clear", "bin ms",
                 "raster", "resolve", "vs single", "vs OpenMP", "mismatches");
     for (const auto& r : rows) {
-        char clearText[32] = "-", vsSingle[32] = "-", vsOpenMP[32] = "-", mismatch[32] = "reference";
-        if (r.isGpu) std::snprintf(clearText, sizeof clearText, "%.3f", r.clearMs);
+        char vsSingle[32] = "-", vsOpenMP[32] = "-", mismatch[32] = "reference";
         if (cpuSingleMs > 0) std::snprintf(vsSingle, sizeof vsSingle, "%.1fx", cpuSingleMs / r.frameMs);
         if (cpuOpenMPMs > 0) std::snprintf(vsOpenMP, sizeof vsOpenMP, "%.1fx", cpuOpenMPMs / r.frameMs);
         if (r.checked) std::snprintf(mismatch, sizeof mismatch, "%llu", (unsigned long long)r.mismatches);
-        std::printf("%-22s %10.3f %9s %9.3f %9.3f %9.3f %12s %12s %11s\n", r.implementation.c_str(), r.frameMs,
-                    clearText, r.binMs, r.rasterMs, r.resolveMs, vsSingle, vsOpenMP, mismatch);
+        std::printf("%-22s %10.3f %9.3f %9.3f %9.3f %9.3f %12s %12s %11s\n", r.implementation.c_str(), r.frameMs,
+                    r.clearMs, r.binMs, r.rasterMs, r.resolveMs, vsSingle, vsOpenMP, mismatch);
     }
 #ifndef ZBUFFER_CPU_ONLY
     std::printf("\nTransfers (not in frame time): upload triangles %.3f ms\n", uploadMs);
@@ -381,17 +411,12 @@ int main(int argc, char** argv) {
             if (cpuSingleMs > 0) csv << cpuSingleMs / r.frameMs;
             csv << ',';
             if (cpuOpenMPMs > 0) csv << cpuOpenMPMs / r.frameMs;
-            csv << ',' << (r.checked ? std::to_string(r.mismatches) : "") << ',';
-            if (r.isGpu) csv << r.uploadMs;
-            csv << ',';
-            if (r.isGpu) csv << r.downloadMs;
-            csv << ',';
+            csv << ',' << (r.checked ? std::to_string(r.mismatches) : "") << ',' << r.uploadMs << ','
+                << r.downloadMs << ',';
             if (!r.isGpu) csv << (r.implementation == "cpu_single_thread" ? 1 : openMPThreadCount());
             csv << ',';
             if (!r.isGpu) csv << o.cpuTileSize;
-            csv << ',';
-            if (r.isGpu) csv << r.clearMs;
-            csv << ',' << csvText(r.isGpu ? gpuName : "") << ',' << csvText(cpuName) << '\n';
+            csv << ',' << r.clearMs << ',' << csvText(r.isGpu ? gpuName : "") << ',' << csvText(cpuName) << '\n';
         }
     }
     return allMatch ? 0 : 1;
