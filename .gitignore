@@ -4,3 +4,5 @@ results.csv
 results.png
 meshes/*.ply
 meshes/*.obj
+output_gpu/
+models/

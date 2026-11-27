@@ -177,7 +177,7 @@ struct GpuRasterizer::Impl {
     unsigned int* tileCursors = nullptr;
     unsigned int* tileList = nullptr;
 
-    cudaEvent_t start{}, afterBinning{}, afterRaster{}, afterResolve{};
+    cudaEvent_t start{}, afterClear{}, afterBinning{}, afterRaster{}, afterResolve{};
 };
 
 GpuRasterizer::GpuRasterizer(int width, int height) : impl(new Impl) {
@@ -206,6 +206,7 @@ GpuRasterizer::GpuRasterizer(int width, int height) : impl(new Impl) {
     CUDA_CHECK(cudaMalloc(&s.tileOffsets, sizeof(unsigned int) * s.tileCount));
     CUDA_CHECK(cudaMalloc(&s.tileCursors, sizeof(unsigned int) * s.tileCount));
     CUDA_CHECK(cudaEventCreate(&s.start));
+    CUDA_CHECK(cudaEventCreate(&s.afterClear));
     CUDA_CHECK(cudaEventCreate(&s.afterBinning));
     CUDA_CHECK(cudaEventCreate(&s.afterRaster));
     CUDA_CHECK(cudaEventCreate(&s.afterResolve));
@@ -216,8 +217,16 @@ GpuRasterizer::~GpuRasterizer() {
     cudaFree(s.triangles); cudaFree(s.colors); cudaFree(s.depthBuffer); cudaFree(s.triangleIds);
     cudaFree(s.packed); cudaFree(s.image); cudaFree(s.tileCounts); cudaFree(s.tileOffsets);
     cudaFree(s.tileCursors); cudaFree(s.tileList);
-    cudaEventDestroy(s.start); cudaEventDestroy(s.afterBinning);
+    cudaEventDestroy(s.start); cudaEventDestroy(s.afterClear); cudaEventDestroy(s.afterBinning);
     cudaEventDestroy(s.afterRaster); cudaEventDestroy(s.afterResolve);
+}
+
+std::string GpuRasterizer::deviceName() const {
+    int device = 0;
+    cudaDeviceProp properties{};
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
+    return properties.name;
 }
 
 std::string GpuRasterizer::deviceDescription() const {
@@ -268,9 +277,22 @@ GpuFrameTiming GpuRasterizer::render(GpuVersion version) {
     const bool haveTriangles = s.triangleCount > 0;
 
     CUDA_CHECK(cudaEventRecord(s.start));
+    switch (version) {
+        case GpuVersion::V1TwoPass:
+            CUDA_CHECK(cudaMemset(s.depthBuffer, 0xFF, sizeof(unsigned int) * s.pixelCount));
+            CUDA_CHECK(cudaMemset(s.triangleIds, 0xFF, sizeof(unsigned int) * s.pixelCount));
+            break;
+        case GpuVersion::V2PackedAtomic:
+            CUDA_CHECK(cudaMemset(s.packed, 0xFF, sizeof(unsigned long long) * s.pixelCount));
+            break;
+        case GpuVersion::V3TileBinning:  // packed needs no clear: every pixel is written once
+            CUDA_CHECK(cudaMemset(s.tileCounts, 0, sizeof(unsigned int) * s.tileCount));
+            CUDA_CHECK(cudaMemset(s.tileCursors, 0, sizeof(unsigned int) * s.tileCount));
+            break;
+    }
+    CUDA_CHECK(cudaEventRecord(s.afterClear));
+
     if (version == GpuVersion::V3TileBinning) {
-        CUDA_CHECK(cudaMemset(s.tileCounts, 0, sizeof(unsigned int) * s.tileCount));
-        CUDA_CHECK(cudaMemset(s.tileCursors, 0, sizeof(unsigned int) * s.tileCount));
         if (haveTriangles)
             v3CountKernel<<<triangleBlocks, TRIANGLE_BLOCK_THREADS>>>(s.triangles, s.triangleCount, s.tilesX,
                                                                       s.tileCounts);
@@ -294,8 +316,6 @@ GpuFrameTiming GpuRasterizer::render(GpuVersion version) {
 
     switch (version) {
         case GpuVersion::V1TwoPass:
-            CUDA_CHECK(cudaMemset(s.depthBuffer, 0xFF, sizeof(unsigned int) * s.pixelCount));
-            CUDA_CHECK(cudaMemset(s.triangleIds, 0xFF, sizeof(unsigned int) * s.pixelCount));
             if (haveTriangles) {
                 v1DepthPassKernel<<<triangleBlocks, TRIANGLE_BLOCK_THREADS>>>(s.triangles, s.triangleCount,
                                                                               s.width, s.depthBuffer);
@@ -304,7 +324,6 @@ GpuFrameTiming GpuRasterizer::render(GpuVersion version) {
             }
             break;
         case GpuVersion::V2PackedAtomic:
-            CUDA_CHECK(cudaMemset(s.packed, 0xFF, sizeof(unsigned long long) * s.pixelCount));
             if (haveTriangles)
                 v2PackedPassKernel<<<triangleBlocks, TRIANGLE_BLOCK_THREADS>>>(s.triangles, s.triangleCount,
                                                                                s.width, s.packed);
@@ -329,7 +348,8 @@ GpuFrameTiming GpuRasterizer::render(GpuVersion version) {
 
     GpuFrameTiming timing;
     CUDA_CHECK(cudaEventElapsedTime(&timing.totalMs, s.start, s.afterResolve));
-    CUDA_CHECK(cudaEventElapsedTime(&timing.binMs, s.start, s.afterBinning));
+    CUDA_CHECK(cudaEventElapsedTime(&timing.clearMs, s.start, s.afterClear));
+    CUDA_CHECK(cudaEventElapsedTime(&timing.binMs, s.afterClear, s.afterBinning));
     CUDA_CHECK(cudaEventElapsedTime(&timing.rasterMs, s.afterBinning, s.afterRaster));
     CUDA_CHECK(cudaEventElapsedTime(&timing.resolveMs, s.afterRaster, s.afterResolve));
     return timing;

@@ -45,6 +45,7 @@ struct Options {
     bool yawSet = false;
     bool cull = true;
     bool skipCpuSingle = false;
+    bool gpuOnly = false;
     std::string outputDirectory = "output";
     std::string csvPath = "results.csv";
 };
@@ -64,6 +65,7 @@ void printUsage() {
         "  --yaw DEG --pitch DEG  model rotation (layers default to 0 0)\n"
         "  --no-cull            keep back faces\n"
         "  --skip-cpu-single    reference = OpenMP (for huge runs; OpenMP is checked equal to single anyway)\n"
+        "  --gpu-only           no CPU timing or CPU rows; one untimed CPU render checks correctness\n"
         "  --out DIR            image output directory (default output)\n"
         "  --csv PATH           CSV file to append to (default results.csv, empty string disables)\n");
 }
@@ -94,6 +96,7 @@ bool parseOptions(int argc, char** argv, Options& o) {
         else if (a == "--pitch") { o.pitch = std::stof(next()); o.yawSet = true; }
         else if (a == "--no-cull") o.cull = false;
         else if (a == "--skip-cpu-single") o.skipCpuSingle = true;
+        else if (a == "--gpu-only") o.gpuOnly = true;
         else if (a == "--out") o.outputDirectory = next();
         else if (a == "--csv") o.csvPath = next();
         else if (a == "--help" || a == "-h") { printUsage(); std::exit(0); }
@@ -120,6 +123,7 @@ std::string cpuBrandString() {
 #endif
     std::string s = brand;
     s.erase(0, s.find_first_not_of(' '));
+    s.erase(s.find_last_not_of(' ') + 1);
     return s.empty() ? "unknown CPU" : s;
 }
 
@@ -188,7 +192,21 @@ struct ResultRow {
     double frameMs = 0, binMs = 0, rasterMs = 0, resolveMs = 0;
     uint64_t mismatches = 0;
     bool checked = false;
+    // GPU rows only.
+    bool isGpu = false;
+    double clearMs = 0, uploadMs = 0, downloadMs = 0;
 };
+
+// A text field for the CSV, quoted so commas inside a hardware name do not split it.
+std::string csvText(const std::string& text) {
+    if (text.empty()) return "";
+    std::string quoted = "\"";
+    for (char c : text) {
+        if (c == '"') quoted += '"';
+        quoted += c;
+    }
+    return quoted + "\"";
+}
 
 }  // namespace
 
@@ -247,39 +265,49 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> referenceIds, referenceImage, testIds, testImage;
     CpuRasterStats stats;
 
-    double cpuSingleMs = 0;
-    if (!o.skipCpuSingle) {
-        cpuSingleMs = timeCpuMedianMs(o.cpuIterations, [&] {
-            rasterizeCpuSingleThread(scene, packed, &stats);
-            resolvePacked(packed, scene.colors, referenceIds, referenceImage, false);
-        });
-        rows.push_back({"cpu_single_thread", cpuSingleMs, 0, 0, 0, 0, false});
-    }
-
-    double cpuOpenMPMs = timeCpuMedianMs(o.cpuIterations, [&] {
-        rasterizeCpuOpenMP(scene, packed, o.cpuTileSize);
-        resolvePacked(packed, scene.colors, testIds, testImage, true);
-    });
-    if (o.skipCpuSingle) {
-        referenceIds = testIds;
-        referenceImage = testImage;
-        rows.push_back({"cpu_openmp", cpuOpenMPMs, 0, 0, 0, 0, false});
+    // Zero means "not measured": the matching speedup is then left blank.
+    double cpuSingleMs = 0, cpuOpenMPMs = 0;
+    const bool ranCpuSingle = o.gpuOnly || !o.skipCpuSingle;
+    if (o.gpuOnly) {
+        // One untimed reference render for the correctness check. No CPU rows.
+        rasterizeCpuSingleThread(scene, packed, &stats);
+        resolvePacked(packed, scene.colors, referenceIds, referenceImage, false);
     } else {
-        rows.push_back({"cpu_openmp", cpuOpenMPMs, 0, 0, 0, countMismatches(referenceIds, testIds), true});
+        if (!o.skipCpuSingle) {
+            cpuSingleMs = timeCpuMedianMs(o.cpuIterations, [&] {
+                rasterizeCpuSingleThread(scene, packed, &stats);
+                resolvePacked(packed, scene.colors, referenceIds, referenceImage, false);
+            });
+            rows.push_back({"cpu_single_thread", cpuSingleMs, 0, 0, 0, 0, false});
+        }
+
+        cpuOpenMPMs = timeCpuMedianMs(o.cpuIterations, [&] {
+            rasterizeCpuOpenMP(scene, packed, o.cpuTileSize);
+            resolvePacked(packed, scene.colors, testIds, testImage, true);
+        });
+        if (o.skipCpuSingle) {
+            referenceIds = testIds;
+            referenceImage = testImage;
+            rows.push_back({"cpu_openmp", cpuOpenMPMs, 0, 0, 0, 0, false});
+        } else {
+            rows.push_back({"cpu_openmp", cpuOpenMPMs, 0, 0, 0, countMismatches(referenceIds, testIds), true});
+        }
     }
     writeBmp(prefix + "_cpu.bmp", referenceImage, o.width, o.height);
 
     uint64_t coveredPixels = 0;
     for (uint32_t id : referenceIds) coveredPixels += id != NO_TRIANGLE;
-    if (!o.skipCpuSingle)
+    if (ranCpuSingle)
         std::printf("Fragments %llu over %llu covered pixels -> average depth complexity %.2f\n",
                     (unsigned long long)stats.fragments, (unsigned long long)coveredPixels,
                     coveredPixels ? (double)stats.fragments / coveredPixels : 0.0);
 
     // ---------------------------------------------------------------- GPU
-    double uploadMs = 0, downloadMs = 0;
+    double uploadMs = 0;
     uint64_t tileListEntries = 0;
+    std::string gpuName;
 #ifndef ZBUFFER_CPU_ONLY
+    gpuName = gpu.deviceName();
     uploadMs = gpu.uploadScene(scene);
     const struct { GpuVersion version; const char* name; const char* file; } versions[] = {
         {GpuVersion::V1TwoPass, "gpu_v1_two_pass", "_v1.bmp"},
@@ -288,15 +316,20 @@ int main(int argc, char** argv) {
     };
     for (const auto& v : versions) {
         for (int i = 0; i < 3; ++i) gpu.render(v.version);  // warm-up (also sizes V3's tile list)
-        std::vector<double> total, bin, raster, resolve;
+        std::vector<double> total, clear, bin, raster, resolve;
         for (int i = 0; i < o.gpuIterations; ++i) {
             GpuFrameTiming t = gpu.render(v.version);
-            total.push_back(t.totalMs); bin.push_back(t.binMs); raster.push_back(t.rasterMs); resolve.push_back(t.resolveMs);
+            total.push_back(t.totalMs); clear.push_back(t.clearMs); bin.push_back(t.binMs);
+            raster.push_back(t.rasterMs); resolve.push_back(t.resolveMs);
         }
-        downloadMs = gpu.download(testIds, testImage);
+        const double downloadMs = gpu.download(testIds, testImage);
         if (v.version == GpuVersion::V3TileBinning) tileListEntries = gpu.lastTileListEntries();
         ResultRow row{v.name, medianOf(total), medianOf(bin), medianOf(raster), medianOf(resolve),
                       countMismatches(referenceIds, testIds), true};
+        row.isGpu = true;
+        row.clearMs = medianOf(clear);
+        row.uploadMs = uploadMs;
+        row.downloadMs = downloadMs;
         rows.push_back(row);
         writeBmp(prefix + v.file, testImage, o.width, o.height);
         if (row.mismatches)
@@ -306,19 +339,21 @@ int main(int argc, char** argv) {
 #endif
 
     // ---------------------------------------------------------------- report
-    const double singleBaseline = o.skipCpuSingle ? 0.0 : cpuSingleMs;
-    std::printf("\n%-22s %10s %9s %9s %9s %12s %12s %11s\n", "implementation", "frame ms", "bin ms", "raster",
-                "resolve", "vs single", "vs OpenMP", "mismatches");
+    std::printf("\n%-22s %10s %9s %9s %9s %9s %12s %12s %11s\n", "implementation", "frame ms", "clear", "bin ms",
+                "raster", "resolve", "vs single", "vs OpenMP", "mismatches");
     for (const auto& r : rows) {
-        char vsSingle[32] = "-", vsOpenMP[32] = "-", mismatch[32] = "reference";
-        if (singleBaseline > 0) std::snprintf(vsSingle, sizeof vsSingle, "%.1fx", singleBaseline / r.frameMs);
-        std::snprintf(vsOpenMP, sizeof vsOpenMP, "%.1fx", cpuOpenMPMs / r.frameMs);
+        char clearText[32] = "-", vsSingle[32] = "-", vsOpenMP[32] = "-", mismatch[32] = "reference";
+        if (r.isGpu) std::snprintf(clearText, sizeof clearText, "%.3f", r.clearMs);
+        if (cpuSingleMs > 0) std::snprintf(vsSingle, sizeof vsSingle, "%.1fx", cpuSingleMs / r.frameMs);
+        if (cpuOpenMPMs > 0) std::snprintf(vsOpenMP, sizeof vsOpenMP, "%.1fx", cpuOpenMPMs / r.frameMs);
         if (r.checked) std::snprintf(mismatch, sizeof mismatch, "%llu", (unsigned long long)r.mismatches);
-        std::printf("%-22s %10.3f %9.3f %9.3f %9.3f %12s %12s %11s\n", r.implementation.c_str(), r.frameMs, r.binMs,
-                    r.rasterMs, r.resolveMs, vsSingle, vsOpenMP, mismatch);
+        std::printf("%-22s %10.3f %9s %9.3f %9.3f %9.3f %12s %12s %11s\n", r.implementation.c_str(), r.frameMs,
+                    clearText, r.binMs, r.rasterMs, r.resolveMs, vsSingle, vsOpenMP, mismatch);
     }
 #ifndef ZBUFFER_CPU_ONLY
-    std::printf("\nTransfers (not in frame time): upload triangles %.3f ms, download image %.3f ms\n", uploadMs, downloadMs);
+    std::printf("\nTransfers (not in frame time): upload triangles %.3f ms\n", uploadMs);
+    for (const auto& r : rows)
+        if (r.isGpu) std::printf("  %-22s download image %.3f ms\n", r.implementation.c_str(), r.downloadMs);
     std::printf("V3 tile list entries: %llu (%.2f tiles per triangle)\n", (unsigned long long)tileListEntries,
                 scene.triangles.empty() ? 0.0 : (double)tileListEntries / scene.triangles.size());
 #endif
@@ -334,13 +369,29 @@ int main(int argc, char** argv) {
         std::ofstream csv(o.csvPath, std::ios::app);
         if (writeHeader)
             csv << "scene,input_triangles,rasterized_triangles,width,height,fragments,implementation,frame_ms,bin_ms,"
-                   "raster_ms,resolve_ms,speedup_vs_cpu_single,speedup_vs_cpu_openmp,mismatched_pixels,upload_ms,download_ms\n";
+                   "raster_ms,resolve_ms,speedup_vs_cpu_single,speedup_vs_cpu_openmp,mismatched_pixels,upload_ms,download_ms,"
+                   "cpu_threads,cpu_tile,clear_ms,gpu_name,cpu_name\n";
+        // With --gpu-only the CPU speedups come from another run, so cpu_name is filled in with them.
+        const std::string cpuName = o.gpuOnly ? "" : cpuBrandString();
         for (const auto& r : rows) {
             csv << sceneLabel << ',' << scene.inputTriangles << ',' << scene.triangles.size() << ',' << o.width << ','
                 << o.height << ',' << stats.fragments << ',' << r.implementation << ',' << r.frameMs << ',' << r.binMs << ','
-                << r.rasterMs << ',' << r.resolveMs << ',' << (singleBaseline > 0 ? singleBaseline / r.frameMs : 0.0)
-                << ',' << cpuOpenMPMs / r.frameMs << ',' << (r.checked ? std::to_string(r.mismatches) : "")
-                << ',' << uploadMs << ',' << downloadMs << '\n';
+                << r.rasterMs << ',' << r.resolveMs << ',';
+            // Fields that do not apply to a row stay blank.
+            if (cpuSingleMs > 0) csv << cpuSingleMs / r.frameMs;
+            csv << ',';
+            if (cpuOpenMPMs > 0) csv << cpuOpenMPMs / r.frameMs;
+            csv << ',' << (r.checked ? std::to_string(r.mismatches) : "") << ',';
+            if (r.isGpu) csv << r.uploadMs;
+            csv << ',';
+            if (r.isGpu) csv << r.downloadMs;
+            csv << ',';
+            if (!r.isGpu) csv << (r.implementation == "cpu_single_thread" ? 1 : openMPThreadCount());
+            csv << ',';
+            if (!r.isGpu) csv << o.cpuTileSize;
+            csv << ',';
+            if (r.isGpu) csv << r.clearMs;
+            csv << ',' << csvText(r.isGpu ? gpuName : "") << ',' << csvText(cpuName) << '\n';
         }
     }
     return allMatch ? 0 : 1;
