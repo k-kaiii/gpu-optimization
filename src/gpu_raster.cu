@@ -221,19 +221,20 @@ GpuRasterizer::~GpuRasterizer() {
     cudaEventDestroy(s.afterRaster); cudaEventDestroy(s.afterResolve);
 }
 
-std::string GpuRasterizer::deviceName() const {
+static cudaDeviceProp currentDeviceProperties() {
     int device = 0;
     cudaDeviceProp properties{};
     CUDA_CHECK(cudaGetDevice(&device));
     CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
-    return properties.name;
+    return properties;
+}
+
+std::string GpuRasterizer::deviceName() const {
+    return currentDeviceProperties().name;
 }
 
 std::string GpuRasterizer::deviceDescription() const {
-    int device = 0;
-    cudaDeviceProp properties{};
-    CUDA_CHECK(cudaGetDevice(&device));
-    CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
+    const cudaDeviceProp properties = currentDeviceProperties();
     int runtimeVersion = 0, driverVersion = 0;
     cudaRuntimeGetVersion(&runtimeVersion);
     cudaDriverGetVersion(&driverVersion);

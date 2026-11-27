@@ -194,8 +194,8 @@ struct ResultRow {
     uint64_t mismatches = 0;
     bool checked = false;
     bool isGpu = false;
-    double clearMs = 0;                    // time to reset the buffers
-    double uploadMs = 0, downloadMs = 0;   // transfers, stay 0 on CPU rows
+    double clearMs = 0;     // time to reset the buffers
+    double downloadMs = 0;  // GPU rows only
 };
 
 // Median of per-stage samples, skipping the first one (the warm-up run).
@@ -359,7 +359,6 @@ int main(int argc, char** argv) {
                       countMismatches(referenceIds, testIds), true};
         row.isGpu = true;
         row.clearMs = medianOf(clear);
-        row.uploadMs = uploadMs;
         row.downloadMs = downloadMs;
         rows.push_back(row);
         writeBmp(prefix + v.file, testImage, o.width, o.height);
@@ -411,7 +410,7 @@ int main(int argc, char** argv) {
             if (cpuSingleMs > 0) csv << cpuSingleMs / r.frameMs;
             csv << ',';
             if (cpuOpenMPMs > 0) csv << cpuOpenMPMs / r.frameMs;
-            csv << ',' << (r.checked ? std::to_string(r.mismatches) : "") << ',' << r.uploadMs << ','
+            csv << ',' << (r.checked ? std::to_string(r.mismatches) : "") << ',' << (r.isGpu ? uploadMs : 0.0) << ','
                 << r.downloadMs << ',';
             if (!r.isGpu) csv << (r.implementation == "cpu_single_thread" ? 1 : openMPThreadCount());
             csv << ',';

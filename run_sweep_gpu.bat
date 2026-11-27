@@ -11,6 +11,7 @@ set OUT=output_gpu
 set BUNNY=models\bunny\reconstruction\bun_zipper.ply
 set DRAGON=models\dragon_recon\dragon_vrip.ply
 set FAILED=0
+set COMMON=--gpu-only --iters 20 --csv %CSV% --out %OUT%
 
 if not exist %EXE% (
     echo Build first: zbuffer_bench.exe not found in build\
@@ -27,11 +28,11 @@ if not exist %DRAGON% (
 if exist %CSV% del %CSV%
 
 for %%R in (640x480 1280x720 1920x1080) do (
-    %EXE% --scene cubes --cubes 5 --res %%R --gpu-only --iters 20 --csv %CSV% --out %OUT%
+    %EXE% --scene cubes --cubes 5 --res %%R %COMMON%
     if errorlevel 1 set FAILED=1
-    %EXE% --mesh %BUNNY% --res %%R --gpu-only --iters 20 --csv %CSV% --out %OUT%
+    %EXE% --mesh %BUNNY% --res %%R %COMMON%
     if errorlevel 1 set FAILED=1
-    %EXE% --mesh %DRAGON% --res %%R --gpu-only --iters 20 --csv %CSV% --out %OUT%
+    %EXE% --mesh %DRAGON% --res %%R %COMMON%
     if errorlevel 1 set FAILED=1
 )
 
