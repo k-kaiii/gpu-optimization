@@ -1,0 +1,27 @@
+# cube: 8 vertices, 12 triangles, CCW winding (outward normals)
+v -1 -1 -1
+v  1 -1 -1
+v  1  1 -1
+v -1  1 -1
+v -1 -1  1
+v  1 -1  1
+v  1  1  1
+v -1  1  1
+# front (z+)
+f 5 6 7
+f 5 7 8
+# back (z-)
+f 1 3 2
+f 1 4 3
+# right (x+)
+f 2 3 7
+f 2 7 6
+# left (x-)
+f 1 5 8
+f 1 8 4
+# top (y+)
+f 4 8 7
+f 4 7 3
+# bottom (y-)
+f 1 2 6
+f 1 6 5
