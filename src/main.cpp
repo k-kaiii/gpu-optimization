@@ -342,6 +342,11 @@ int main(int argc, char** argv) {
                 << ',' << cpuOpenMPMs / r.frameMs << ',' << (r.checked ? std::to_string(r.mismatches) : "")
                 << ',' << uploadMs << ',' << downloadMs << '\n';
         }
+        csv.close();  // flushes, so a failed write shows up here
+        if (!csv) {   // not opened (for example open in Excel) or not fully written
+            std::fprintf(stderr, "cannot write %s\n", o.csvPath.c_str());
+            return 1;
+        }
     }
     return allMatch ? 0 : 1;
 }

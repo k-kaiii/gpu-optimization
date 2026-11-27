@@ -37,7 +37,7 @@ def main(path):
     keys = list(frame_ms.keys())
     implementations = [i for i in ORDER if any(i in frame_ms[k] for k in keys)]
 
-    fig, axes = plt.subplots(2, 1, figsize=(max(10, len(keys) * 0.9), 9))
+    fig, axes = plt.subplots(2, 1, figsize=(max(10, len(keys) * 1.1), 9))
     width = 0.8 / len(implementations)
     for panel, (axis, speedup) in enumerate(zip(axes, [False, True])):
         for n, implementation in enumerate(implementations):
