@@ -10,8 +10,9 @@ for %%R in (640x480 1280x720 1920x1080) do (
     %EXE% --scene cubes --cubes 5 --res %%R
     %EXE% --scene sphere --tris 70000 --res %%R
     %EXE% --scene sphere --tris 870000 --res %%R
-    if exist meshes\bun_zipper.ply %EXE% --mesh meshes\bun_zipper.ply --res %%R
-    if exist meshes\dragon_vrip.ply %EXE% --mesh meshes\dragon_vrip.ply --res %%R
+    for %%M in (bun_zipper.ply stanford-bunny.obj xyzrgb_dragon.obj dragon_vrip.ply) do (
+        if exist meshes\%%M %EXE% --mesh meshes\%%M --res %%R
+    )
 )
 
 rem Overdraw sweep: same screen area, more and more stacked layers.

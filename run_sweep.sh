@@ -8,8 +8,9 @@ for R in 640x480 1280x720 1920x1080; do
     $EXE --scene cubes --cubes 5 --res $R
     $EXE --scene sphere --tris 70000 --res $R
     $EXE --scene sphere --tris 870000 --res $R
-    if [ -f meshes/bun_zipper.ply ]; then $EXE --mesh meshes/bun_zipper.ply --res $R; fi
-    if [ -f meshes/dragon_vrip.ply ]; then $EXE --mesh meshes/dragon_vrip.ply --res $R; fi
+    for M in bun_zipper.ply stanford-bunny.obj xyzrgb_dragon.obj dragon_vrip.ply; do
+        if [ -f meshes/$M ]; then $EXE --mesh meshes/$M --res $R; fi
+    done
 done
 
 # Overdraw sweep: same screen area, more and more stacked layers.

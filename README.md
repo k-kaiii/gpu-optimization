@@ -14,6 +14,17 @@ A small benchmark that renders the same scene with five rasterizers and checks t
 Display (CUDA–OpenGL interop) is deliberately left out. This program proves correctness and speed first; the
 window is the next step (see the end of this file).
 
+## Team members and contributions
+
+| Member | Student ID | Contribution |
+|---|---|---|
+| Karun Tancharoen | 66070503407 | CPU baseline: OBJ/PLY loading, model-view-projection and viewport transform, single-thread and OpenMP rasterizers that serve as the correctness reference |
+| Punyanuch Kajornchaikitti | 66070503438 | GPU design: V1 two-pass atomic, V2 packed 64-bit atomic and V3 tile binning kernels |
+| Peeradon Deewan | 66070503444 | Evaluation: correctness check against the CPU image, benchmark sweep, timing method, Nsight Compute profiling, test meshes |
+| Sikantchaya Thepa | 66070503452 | Expected-outcome analysis and results interpretation: performance hypotheses, V1/V2/V3 crossover analysis |
+
+All members contributed to the report and the presentation.
+
 ## Build
 
 ### Windows (Visual Studio 2022 + CUDA Toolkit 13.x)
