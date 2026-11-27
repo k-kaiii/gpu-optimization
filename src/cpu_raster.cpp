@@ -2,10 +2,18 @@
 #include "cpu_raster.h"
 
 #include <algorithm>
+#include <chrono>
 
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+
+namespace {
+using Clock = std::chrono::steady_clock;
+double msBetween(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+}  // namespace
 
 int openMPThreadCount() {
 #ifdef _OPENMP
@@ -15,9 +23,12 @@ int openMPThreadCount() {
 #endif
 }
 
-void rasterizeCpuSingleThread(const Scene& scene, std::vector<uint64_t>& packed, CpuRasterStats* stats) {
+void rasterizeCpuSingleThread(const Scene& scene, std::vector<uint64_t>& packed, CpuRasterStats* stats,
+                              CpuStageTimes* times) {
     const int width = scene.width;
+    const auto t0 = Clock::now();
     packed.assign((size_t)scene.width * scene.height, EMPTY_PACKED);
+    const auto t1 = Clock::now();
     uint64_t fragments = 0;
     for (uint32_t id = 0; id < (uint32_t)scene.triangles.size(); ++id) {
         const ScreenTriangle& t = scene.triangles[id];
@@ -33,13 +44,24 @@ void rasterizeCpuSingleThread(const Scene& scene, std::vector<uint64_t>& packed,
         }
     }
     if (stats) stats->fragments = fragments;
+    if (times) {
+        times->clearMs = msBetween(t0, t1);
+        times->binMs = 0;
+        times->rasterMs = msBetween(t1, Clock::now());
+    }
 }
 
-void rasterizeCpuOpenMP(const Scene& scene, std::vector<uint64_t>& packed, int tileSize) {
+void rasterizeCpuOpenMP(const Scene& scene, std::vector<uint64_t>& packed, int tileSize, CpuStageTimes* times) {
     const int width = scene.width, height = scene.height;
     const int tilesX = (width + tileSize - 1) / tileSize;
     const int tilesY = (height + tileSize - 1) / tileSize;
-    packed.assign((size_t)width * height, EMPTY_PACKED);
+        const auto t0 = Clock::now();
+    // Every thread clears its own part of the buffer (the GPU clears in parallel too).
+    packed.resize((size_t)width * height);
+    const int64_t pixelCount = (int64_t)packed.size();
+#pragma omp parallel for
+    for (int64_t i = 0; i < pixelCount; ++i) packed[i] = EMPTY_PACKED;
+    const auto t1 = Clock::now();
 
     // Parallel binning, same scheme as GPU V3: each thread takes a contiguous chunk of
     // triangles, (1) counts how many land in each tile, (2) a prefix sum over
@@ -88,6 +110,7 @@ void rasterizeCpuOpenMP(const Scene& scene, std::vector<uint64_t>& packed, int t
         for (int64_t id = chunkBegin(thread); id < chunkBegin(thread + 1); ++id)
             forEachTile(scene.triangles[id], [&](int tile) { tileList[myCounts[tile]++] = (uint32_t)id; });
     }
+    const auto t2 = Clock::now();
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int tile = 0; tile < tileCount; ++tile) {
@@ -108,6 +131,11 @@ void rasterizeCpuOpenMP(const Scene& scene, std::vector<uint64_t>& packed, int t
                 }
             }
         }
+    }
+    if (times) {
+        times->clearMs = msBetween(t0, t1);
+        times->binMs = msBetween(t1, t2);
+        times->rasterMs = msBetween(t2, Clock::now());
     }
 }
 
