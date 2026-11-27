@@ -27,13 +27,11 @@ if not exist %DRAGON% (
 )
 if exist %CSV% del %CSV%
 
+rem "||" catches every non-zero exit code. "if errorlevel 1" misses crashes, whose codes are negative.
 for %%R in (640x480 1280x720 1920x1080) do (
-    %EXE% --scene cubes --cubes 5 --res %%R %COMMON%
-    if errorlevel 1 set FAILED=1
-    %EXE% --mesh %BUNNY% --res %%R %COMMON%
-    if errorlevel 1 set FAILED=1
-    %EXE% --mesh %DRAGON% --res %%R %COMMON%
-    if errorlevel 1 set FAILED=1
+    %EXE% --scene cubes --cubes 5 --res %%R %COMMON% || set FAILED=1
+    %EXE% --mesh %BUNNY% --res %%R %COMMON% || set FAILED=1
+    %EXE% --mesh %DRAGON% --res %%R %COMMON% || set FAILED=1
 )
 
 if %FAILED%==1 (
