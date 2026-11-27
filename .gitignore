@@ -10,3 +10,6 @@ results_cpu.csv
 results_gpu.csv
 results_cpu.png
 results_gpu.png
+console.log
+*.ncu-rep
+v_compare.txt
