@@ -14,6 +14,68 @@ A small benchmark that renders the same scene with five rasterizers and checks t
 Display (CUDA–OpenGL interop) is deliberately left out. This program proves correctness and speed first; the
 window is the next step (see the end of this file).
 
+## Quick start: run everything (Windows)
+
+`run_all.bat` builds the program, runs the CPU and GPU sweeps, fills in the speedups and draws both charts.
+
+### 1. Install once
+* NVIDIA GPU and display driver
+* Visual Studio 2022 **Build Tools** or **Community**, with **Desktop development with C++**
+* CUDA Toolkit (the script was tested with 12.9)
+* Python 3, CMake 3.24 or newer and matplotlib, using **A** or **B** below
+
+The bunny and dragon files the script uses are already in `models\`.
+
+If you copied the project folder from another computer, delete its `build\` folder first.
+
+### 2A. Without Anaconda
+Install Python from python.org and tick **Add python.exe to PATH**. Then open
+**x64 Native Tools Command Prompt for VS 2022** from the Start menu:
+```bat
+cd /d C:\path\to\gpu-optimization
+python -m pip install matplotlib cmake
+run_all.bat
+```
+Next time, skip the `pip install` line.
+
+### 2B. With Anaconda or Miniconda
+Open **Anaconda Prompt**. The first time:
+```bat
+cd /d C:\path\to\gpu-optimization
+conda env create -f environment.yml
+conda activate zbuffer
+run_all.bat
+```
+Next time, skip the `conda env create` line. Conda provides only Python, CMake and matplotlib; the driver, CUDA
+Toolkit and Visual Studio must still be installed.
+
+`run_all.bat` loads the compiler by itself only for **Build Tools** in the default folder. If it says the compiler
+was not found (for example with Community), start it from the x64 Native Tools prompt. With conda, run
+`conda activate zbuffer` in that prompt first; if `conda` is not recognized there, run
+`call C:\path\to\anaconda3\Scripts\activate.bat zbuffer` instead.
+
+### GPUs other than RTX 30-series
+The build targets `sm_86` by default. For another GPU, configure the build once before running the script, from
+the x64 Native Tools prompt (89 = RTX 40, 75 = RTX 20 / GTX 16):
+```bat
+cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89
+```
+If `build\` already exists from an earlier attempt, delete it first.
+
+### Running it
+* Plug in AC power, use a performance power mode and close other heavy programs.
+* The script stops at the first failed step and ends with `ALL DONE` when everything worked.
+* It **replaces** earlier results:
+
+| Output | Content |
+|---|---|
+| `results_cpu.csv`, `results_gpu.csv` | timings |
+| `results_cpu.png`, `results_gpu.png` | charts |
+| `output_cpu\`, `output_gpu\` | rendered images |
+
+* Compare the GPU rows of the two CSV files. If the same scene and version differ widely, the GPU's power state
+  probably changed during the run, so fix the power settings and run again.
+
 ## Build
 
 ### Windows (Visual Studio 2022 + CUDA Toolkit 13.x)
@@ -149,7 +211,12 @@ src/cpu_raster.*      single-thread reference, OpenMP tiled version, resolve
 src/gpu_raster.*      V1, V2, V3 kernels + CUDA event timing (plain C++ interface)
 src/main.cpp          options, timing, correctness check, BMP/CSV output
 run_sweep.{bat,sh}    the evaluation matrix
-plot_results.py       results.csv -> results.png
+run_all.bat           build + CPU sweep + GPU sweep + speedups + charts (Windows)
+run_sweep_cpu.bat     CPU sweep: thread counts and tile sizes -> results_cpu.csv
+run_sweep_gpu.bat     GPU sweep -> results_gpu.csv
+fill_speedup.py       adds CPU speedups to results_gpu.csv
+environment.yml       conda environment: Python, CMake, matplotlib
+plot_results.py       results CSV -> results.png
 ```
 
 ## Next steps

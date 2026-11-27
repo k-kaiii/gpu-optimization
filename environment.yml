@@ -1,0 +1,17 @@
+# Conda environment for building and running the benchmark.
+#   conda env create -f environment.yml
+#   conda activate zbuffer
+#   run_all.bat
+#
+# NOT included, install these on the machine itself:
+#   - NVIDIA display driver
+#   - NVIDIA CUDA Toolkit (tested with 12.9), which provides nvcc, the CUDA runtime and Thrust
+#   - Visual Studio 2022 Build Tools with C++, which provides cl, nmake and OpenMP
+name: zbuffer
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12
+  - matplotlib
+  - cmake>=3.24
