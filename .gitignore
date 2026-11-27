@@ -1,0 +1,6 @@
+build*/
+output/
+results.csv
+results.png
+meshes/*.ply
+meshes/*.obj
