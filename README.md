@@ -112,7 +112,7 @@ baseline, and the plots.
 zbuffer_bench --scene cubes  --cubes 5            # 125 interpenetrating cubes, 1,500 triangles
 zbuffer_bench --scene sphere --tris 870000         # bumpy sphere, stand-in for the dragon
 zbuffer_bench --scene layers --layers 64           # 64 stacked big quads: overdraw and load-imbalance stress
-zbuffer_bench --mesh meshes/bun_zipper.ply         # Stanford bunny (.ply ASCII or .obj)
+zbuffer_bench --mesh meshes/stanford-bunny.obj     # Stanford bunny (.obj or ASCII .ply)
   --res 1920x1080   --iters 20   --cpu-iters 3   --no-cull   --out output   --csv results.csv
 ```
 
@@ -136,16 +136,32 @@ Correctness: every implementation matches the CPU reference exactly.
 * The program prints the CPU model and GPU name. Copy those into the report's hardware table.
 
 ### Full sweep and plots
-`run_sweep.bat` (Windows) or `./run_sweep.sh` runs the proposal's matrix (3 scenes × 3 resolutions, plus an
+`run_sweep.bat` (Windows) or `./run_sweep.sh` runs the proposal's matrix (the synthetic scenes and every mesh found in `meshes/` × 3 resolutions, plus an
 overdraw sweep of 1/4/16/64 layers) and then `python plot_results.py` writes `results.png` (needs
 `pip install matplotlib`).
 
-### Stanford models
-Download from the Stanford 3D Scanning Repository and put them in `meshes/`:
-* Bunny: `bunny.tar.gz` → `bunny/reconstruction/bun_zipper.ply` (about 69k triangles)
-* Dragon: `dragon_recon.tar.gz` → `dragon_recon/dragon_vrip.ply` (about 871k triangles)
+### Mesh files (not stored in the repository)
+The meshes are large, so `.gitignore` excludes them. Download them into `meshes/`. `run_sweep` uses whichever
+of these files it finds:
 
-Both are ASCII `.ply` files, which the loader reads directly. Binary `.ply` is not supported; convert it to `.obj`.
+| File in `meshes/` | Model | Triangles | Where to get it |
+|---|---|---|---|
+| `stanford-bunny.obj` | Stanford Bunny | 69,451 | [common-3d-test-models](https://raw.githubusercontent.com/alecjacobson/common-3d-test-models/master/data/stanford-bunny.obj) (`.obj` copy of `bun_zipper.ply`) |
+| `xyzrgb_dragon.obj` | XYZ RGB Asian Dragon, simplified | 249,882 | [common-3d-test-models](https://raw.githubusercontent.com/alecjacobson/common-3d-test-models/master/data/xyzrgb_dragon.obj) |
+| `dragon_vrip.ply` | Stanford Dragon | 871,414 | [`dragon_recon.tar.gz`](https://graphics.stanford.edu/pub/3Dscanrep/dragon/dragon_recon.tar.gz) → `dragon_recon/dragon_vrip.ply` |
+
+Together they give three mesh sizes (about 70k, 250k and 870k triangles) for the speedup plots. The original
+Stanford bunny (`bunny.tar.gz` → `bunny/reconstruction/bun_zipper.ply`) also works; keep only one bunny file, or it runs twice.
+
+The loader reads `.obj` and ASCII `.ply`. Binary `.ply` is not supported; convert it to `.obj` first.
+
+Linux / macOS / Git Bash:
+```bash
+curl -L -o meshes/stanford-bunny.obj https://raw.githubusercontent.com/alecjacobson/common-3d-test-models/master/data/stanford-bunny.obj
+curl -L -o meshes/xyzrgb_dragon.obj  https://raw.githubusercontent.com/alecjacobson/common-3d-test-models/master/data/xyzrgb_dragon.obj
+curl -L https://graphics.stanford.edu/pub/3Dscanrep/dragon/dragon_recon.tar.gz | tar -xzf - -C meshes --strip-components=1 dragon_recon/dragon_vrip.ply
+```
+Windows 10/11 ships `curl` and `tar`, so the same three commands also work in a Command Prompt.
 
 ## Why the GPU image can match the CPU exactly
 
@@ -185,6 +201,15 @@ ncu --set full -k regex:"v1DepthPass|v2PackedPass|v3TileRaster" -c 3 -o v_compar
 On Windows, first enable GPU performance counters (NVIDIA Control Panel → Developer → Manage GPU Performance
 Counters → allow all users), or run from an administrator prompt. Kernels are built with `-lineinfo`, so Nsight
 Compute can map stalls to source lines.
+
+## Credits
+* **Stanford Bunny, Stanford Dragon, XYZ RGB Asian Dragon:** Stanford University Computer Graphics Laboratory,
+  [Stanford 3D Scanning Repository](https://graphics.stanford.edu/data/3Dscanrep/). The XYZ RGB dragon was scanned by
+  XYZ RGB Inc. The `.obj` copies come from Alec Jacobson's
+  [common-3d-test-models](https://github.com/alecjacobson/common-3d-test-models).
+* **Thrust** (bundled with the CUDA Toolkit) for the exclusive scan in V3 binning.
+* Rasterization method: Pineda, "A Parallel Algorithm for Polygon Rasterization," SIGGRAPH 1988 (edge functions);
+  Laine & Karras, "High-Performance Software Rasterization on GPUs," HPG 2011 (tile binning).
 
 ## Laptop notes
 * Plug in AC power and use a "best performance" power mode. Laptop GPUs throttle, which is why every number is
