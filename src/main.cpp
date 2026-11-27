@@ -214,11 +214,37 @@ std::string csvText(const std::string& text) {
     return quoted + "\"";
 }
 
+const std::string CSV_HEADER =
+    "scene,input_triangles,rasterized_triangles,width,height,fragments,implementation,frame_ms,bin_ms,"
+    "raster_ms,resolve_ms,speedup_vs_cpu_single,speedup_vs_cpu_openmp,mismatched_pixels,upload_ms,download_ms,"
+    "cpu_threads,cpu_tile,clear_ms,gpu_name,cpu_name";
+
+// True if rows can be appended: the file is missing or empty, or its first line is CSV_HEADER.
+bool csvAcceptsRows(const std::string& path) {
+    std::ifstream csv(path);
+    std::string firstLine;
+    if (!std::getline(csv, firstLine)) return true;
+    if (!firstLine.empty() && firstLine.back() == '\r') firstLine.pop_back();
+    return firstLine == CSV_HEADER;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     Options o;
     if (!parseOptions(argc, argv, o)) { printUsage(); return 2; }
+#ifdef ZBUFFER_CPU_ONLY
+    if (o.gpuOnly) {
+        std::fprintf(stderr, "--gpu-only needs the CUDA build, this one was built with ZBUFFER_CPU_ONLY\n");
+        return 2;
+    }
+#endif
+    // Checked before the benchmark runs, so no measurement time is wasted.
+    if (!o.csvPath.empty() && !csvAcceptsRows(o.csvPath)) {
+        std::fprintf(stderr, "%s has different columns (made by another version?). Rename it or pass another --csv path.\n",
+                     o.csvPath.c_str());
+        return 2;
+    }
 
     // ---------------------------------------------------------------- scene
     Mesh mesh;
@@ -396,10 +422,7 @@ int main(int argc, char** argv) {
     if (!o.csvPath.empty()) {
         bool writeHeader = !std::filesystem::exists(o.csvPath) || std::filesystem::file_size(o.csvPath) == 0;
         std::ofstream csv(o.csvPath, std::ios::app);
-        if (writeHeader)
-            csv << "scene,input_triangles,rasterized_triangles,width,height,fragments,implementation,frame_ms,bin_ms,"
-                   "raster_ms,resolve_ms,speedup_vs_cpu_single,speedup_vs_cpu_openmp,mismatched_pixels,upload_ms,download_ms,"
-                   "cpu_threads,cpu_tile,clear_ms,gpu_name,cpu_name\n";
+        if (writeHeader) csv << CSV_HEADER << '\n';
         // With --gpu-only the CPU speedups come from another run, so cpu_name is filled in with them.
         const std::string cpuName = o.gpuOnly ? "" : cpuBrandString();
         for (const auto& r : rows) {
