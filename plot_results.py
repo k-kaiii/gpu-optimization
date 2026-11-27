@@ -1,6 +1,8 @@
 """Plots results.csv from zbuffer_bench into results.png.
 
 Usage: python plot_results.py [results.csv]
+Speedups come from the speedup_vs_cpu_single column. A --gpu-only file has none until
+fill_speedup.py has filled it.
 Needs matplotlib (pip install matplotlib).
 """
 import csv
@@ -29,11 +31,13 @@ def main(path):
     if not rows:
         sys.exit("no rows in " + path)
 
-    # frame_ms[(scene, resolution)][implementation]
+    # frame_ms[(scene, resolution)][implementation], and the same for vs_single
     frame_ms = defaultdict(dict)
+    vs_single = defaultdict(dict)
     for r in rows:
         key = (r["scene"], f'{r["width"]}x{r["height"]}')
         frame_ms[key][r["implementation"]] = float(r["frame_ms"])
+        vs_single[key][r["implementation"]] = float(r["speedup_vs_cpu_single"] or 0)  # blank or 0: none
     keys = list(frame_ms.keys())
     implementations = [i for i in ORDER if any(i in frame_ms[k] for k in keys)]
 
@@ -47,10 +51,9 @@ def main(path):
                 if ms is None:
                     continue
                 if speedup:
-                    base = frame_ms[key].get("cpu_single_thread")
-                    if base is None:
+                    if vs_single[key][implementation] <= 0:
                         continue
-                    ys.append(base / ms)
+                    ys.append(vs_single[key][implementation])
                 else:
                     ys.append(ms)
                 xs.append(x + (n - (len(implementations) - 1) / 2) * width)
@@ -65,6 +68,8 @@ def main(path):
     fig.tight_layout()
     fig.savefig("results.png", dpi=130)
     print("wrote results.png")
+    if not any(value > 0 for per_key in vs_single.values() for value in per_key.values()):
+        print(f"note: the speedup chart is empty, {path} has no speedups. For GPU-only results run fill_speedup.py first.")
 
 
 if __name__ == "__main__":
