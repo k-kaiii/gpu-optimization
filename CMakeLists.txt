@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.24)
 
 option(ZBUFFER_CPU_ONLY "Build without CUDA (CPU single-thread + OpenMP only)" OFF)
+option(ZBUFFER_WINDOW "Add the --window live view (CUDA-OpenGL interop, needs GLFW)" OFF)
+if(ZBUFFER_WINDOW AND ZBUFFER_CPU_ONLY)
+    message(FATAL_ERROR "ZBUFFER_WINDOW needs CUDA, so it cannot be combined with ZBUFFER_CPU_ONLY")
+endif()
 
 if(ZBUFFER_CPU_ONLY)
     project(zbuffer_bench LANGUAGES CXX)
@@ -34,6 +38,29 @@ if(ZBUFFER_CPU_ONLY)
     target_compile_definitions(zbuffer_bench PRIVATE ZBUFFER_CPU_ONLY)
 endif()
 
+# Live window. Uses an installed GLFW if CMake finds one, otherwise downloads the GLFW 3.4
+# source once into the build folder. Linux also needs the X11 or Wayland development packages.
+if(ZBUFFER_WINDOW)
+    find_package(OpenGL REQUIRED)
+    find_package(CUDAToolkit REQUIRED)
+    find_package(glfw3 3.3 QUIET)
+    if(NOT glfw3_FOUND)
+        include(FetchContent)
+        set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+        set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+        set(GLFW_INSTALL OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(glfw
+            URL https://github.com/glfw/glfw/releases/download/3.4/glfw-3.4.zip
+            URL_HASH SHA256=b5ec004b2712fd08e8861dc271428f048775200a2df719ccf575143ba749a3e9
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+        FetchContent_MakeAvailable(glfw)
+    endif()
+    target_sources(zbuffer_bench PRIVATE src/display.cpp)
+    target_compile_definitions(zbuffer_bench PRIVATE ZBUFFER_WINDOW)
+    target_link_libraries(zbuffer_bench PRIVATE glfw OpenGL::GL CUDA::cudart_static)  # same runtime nvcc links
+endif()
+
 # The CPU and GPU images must match bit-for-bit, so the host compiler must not fuse
 # multiply + add into one fused multiply-add instruction (MSVC: /fp:precise does not
 # contract unless /fp:contract is given; GCC and Clang need -ffp-contract=off) (the device code already uses
@@ -45,4 +72,7 @@ else()
 endif()
 if(NOT ZBUFFER_CPU_ONLY)
     target_compile_options(zbuffer_bench PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 -lineinfo>)
+    if(MSVC)  # CUDA 13's Thrust headers stop with an error under MSVC's old preprocessor
+        target_compile_options(zbuffer_bench PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>)
+    endif()
 endif()
