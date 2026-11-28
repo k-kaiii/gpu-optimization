@@ -11,8 +11,8 @@ A small benchmark that renders the same scene with five rasterizers and checks t
 | `gpu_v2_packed_atomic` | One thread per triangle, one 64-bit `atomicMin` on `(depth << 32) \| triangleIndex`. Then resolve. |
 | `gpu_v3_tile_binning` | Count → prefix sum → scatter triangles into 16×16 tiles. One block per tile, one thread per pixel, triangles batched through shared memory. **No atomics during rasterization.** |
 
-Display (CUDA–OpenGL interop) is deliberately left out. This program proves correctness and speed first; the
-window is the next step (see the end of this file).
+The display from the proposal (CUDA–OpenGL interop) is the `--window` mode, an optional build; see
+[Live window](#live-window-cudaopengl-interop).
 
 ## Team members and contributions
 
@@ -27,7 +27,7 @@ All members contributed to the report and the presentation.
 
 ## Build
 
-### Windows (Visual Studio 2022 + CUDA Toolkit 12.9 or newer)
+### Windows (Visual Studio 2022 or newer + CUDA Toolkit 12.9 or newer)
 From a "x64 Native Tools Command Prompt for VS 2022":
 ```bat
 cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release
@@ -42,7 +42,7 @@ The default architecture is `sm_86` (RTX 30-series, including the RTX 3050 lapto
 
 Without CMake, a single nvcc line also works:
 ```bat
-nvcc -O3 -std=c++17 -arch=sm_86 -Xcompiler "/O2 /openmp /fp:precise" src\main.cpp src\scene.cpp src\cpu_raster.cpp src\gpu_raster.cu -o zbuffer_bench.exe
+nvcc -O3 -std=c++17 -arch=sm_86 -Xcompiler "/O2 /openmp /fp:precise /Zc:preprocessor" src\main.cpp src\scene.cpp src\cpu_raster.cpp src\gpu_raster.cu -o zbuffer_bench.exe
 ```
 
 ### Linux
@@ -194,14 +194,45 @@ Compute can map stalls to source lines.
 * Rasterization method: Pineda, "A Parallel Algorithm for Polygon Rasterization," SIGGRAPH 1988 (edge functions);
   Laine & Karras, "High-Performance Software Rasterization on GPUs," HPG 2011 (tile binning).
 
+## Live window (CUDA–OpenGL interop)
+The proposal's display. An OpenGL pixel buffer is registered with CUDA once. Every frame it is mapped, the
+resolve kernel writes the image straight into it, and OpenGL copies it into a texture on the GPU and draws it.
+The image never goes back to the CPU.
+
+It needs GLFW, so it is a separate build option. CMake uses an installed GLFW if it finds one, otherwise it
+downloads the GLFW 3.4 source (about 1.6 MB, checked against a SHA-256 hash) into the build folder the first
+time. On Linux, install the X11 or Wayland development packages first.
+```bat
+cmake -S . -B build-window -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DZBUFFER_WINDOW=ON
+cmake --build build-window
+build-window\zbuffer_bench.exe --scene cubes --cubes 5 --window
+build-window\zbuffer_bench.exe --mesh meshes\stanford-bunny.obj --window --version 3 --res 1920x1080
+```
+The scene options work as in the benchmark. `--version 1|2|3` picks the starting version and `--no-spin`
+starts with the rotation paused. `run_sweep.bat` does not use this option.
+
+| Key | Action |
+|---|---|
+| 1 / 2 / 3 | Switch to V1 / V2 / V3 |
+| Space | Pause or resume the rotation |
+| Left / Right | Turn the model 5° |
+| C | Render the current frame again, compare it with the CPU (OpenMP) image, print the mismatch count |
+| Esc | Close |
+
+The title bar shows the GPU frame time (CUDA events, same as the benchmark's frame ms), the CPU front end
+time, the triangle upload time and the frame rate. The transform, culling and fixed-point snapping run on the
+CPU, so while the model spins they run every frame. On dense meshes they limit the frame rate, not the GPU: the
+870k sphere takes about 26 ms on the CPU and about 1.3 ms with V3 on an RTX 5060 laptop GPU. Pause the
+rotation to see the GPU rate alone.
+
 ## Laptop notes
 * Plug in AC power and use a "best performance" power mode. Laptop GPUs throttle, which is why every number is
   a median after warm-up.
 * Very slow V1 runs (huge `--layers` at high resolution) can exceed the Windows GPU watchdog (about 2 s per
   kernel). Lower the layer count if the display driver resets.
-* For the interop window later: on Optimus laptops the OpenGL context must be created on the NVIDIA GPU, or
-  `cudaGraphicsGLRegisterBuffer` fails. Add `extern "C" { __declspec(dllexport) unsigned long NvOptimusEnablement = 1; }`
-  to the program, or force the NVIDIA GPU for the executable in the NVIDIA Control Panel.
+* The live window must run on the NVIDIA GPU, or `cudaGraphicsGLRegisterBuffer` fails. `src/display.cpp`
+  exports `NvOptimusEnablement` to ask for it. If the window still prints an error about registering the
+  buffer, set `zbuffer_bench.exe` to the high-performance NVIDIA processor in the NVIDIA Control Panel.
 
 ## Known simplifications
 * Triangles crossing the near plane are **rejected, not clipped**, and so are vertices beyond an 8192-pixel
@@ -218,6 +249,7 @@ src/scene.{h,cpp}     scenes, .obj/.ply loader, transform + cull + snap to Scree
 src/cpu_raster.*      single-thread reference, OpenMP tiled version, resolve
 src/gpu_raster.*      V1, V2, V3 kernels + CUDA event timing (plain C++ interface)
 src/main.cpp          options, timing, correctness check, BMP/CSV output
+src/display.{h,cpp}   --window: GLFW window, OpenGL pixel buffer mapped into CUDA
 run_sweep.{bat,sh}    the evaluation matrix
 docs/run_sweep.md     how run_sweep.bat works, group by group
 plot_results.py       results.csv -> results.png
@@ -225,7 +257,5 @@ plot_results.py       results.csv -> results.png
 
 ## Next steps
 1. Run `run_sweep.bat` on the RTX 3050 and look at the V1/V2/V3 crossover before building anything else.
-2. Add the window: a GLFW + GLAD Pixel Buffer Object registered with CUDA, mapped each frame. The resolve
-   kernel writes straight into it instead of `image`, with a key to switch versions and a "show difference" mode.
-3. Optional V1 extra worth measuring: read the depth before calling `atomicMin` and skip the atomic when the
+2. Optional V1 extra worth measuring: read the depth before calling `atomicMin` and skip the atomic when the
    fragment is already behind. It's a one-line change and shows how much of V1's cost is atomic traffic.

@@ -27,7 +27,10 @@ public:
 
     std::string deviceDescription() const;
     float uploadScene(const Scene& scene);  // returns host -> device milliseconds
-    GpuFrameTiming render(GpuVersion version);
+    // deviceImage: optional device pointer to width * height RGBA pixels, for example a mapped
+    // OpenGL pixel buffer. The resolve kernel then writes the frame there instead of into the
+    // internal image, so a later download() does not see that frame.
+    GpuFrameTiming render(GpuVersion version, uint32_t* deviceImage = nullptr);
     float download(std::vector<uint32_t>& triangleIds, std::vector<uint32_t>& image);  // returns milliseconds
     uint64_t lastTileListEntries() const;  // V3: total triangle references across all tiles
 
