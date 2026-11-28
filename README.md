@@ -1,3 +1,5 @@
+> **For reviewers: [our benchmark results (Google Drive)](https://drive.google.com/drive/folders/1PassUmvIM-XnMBTqNdXjhUGqEValf9XG?usp=sharing)**
+
 # Z-buffer rasterization in CUDA: proof of concept
 
 A small benchmark that renders the same scene with five rasterizers and checks that every GPU image is
@@ -38,7 +40,9 @@ The NMake generator needs only the Build Tools. CMake's default Visual Studio ge
 installer added its Visual Studio integration; the executable is then in `build\Release\`.
 
 The default architecture is `sm_86` (RTX 30-series, including the RTX 3050 laptop GPU). On another GPU, pass
-`-DCMAKE_CUDA_ARCHITECTURES=89` (RTX 40), `75` (RTX 20 / GTX 16), and so on.
+`-DCMAKE_CUDA_ARCHITECTURES=89` (RTX 40), `75` (RTX 20 / GTX 16), and so on. `run_sweep.bat` is different: it
+builds for the GPU in the PC (`native`). To override that, run `set CUDA_ARCH=75` (or another value) in the same
+Command Prompt before the script.
 
 Without CMake, a single nvcc line also works:
 ```bat
@@ -201,7 +205,12 @@ The image never goes back to the CPU.
 
 It needs GLFW, so it is a separate build option. CMake uses an installed GLFW if it finds one, otherwise it
 downloads the GLFW 3.4 source (about 1.6 MB, checked against a SHA-256 hash) into the build folder the first
-time. On Linux, install the X11 or Wayland development packages first.
+time.
+
+On Linux, the downloaded GLFW builds both its X11 and Wayland backends, so install both sets of development
+packages first. To use only one, add `-DGLFW_BUILD_WAYLAND=OFF` (X11 only) or `-DGLFW_BUILD_X11=OFF` (Wayland
+only) to the first `cmake` command.
+
 ```bat
 cmake -S . -B build-window -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DZBUFFER_WINDOW=ON
 cmake --build build-window
