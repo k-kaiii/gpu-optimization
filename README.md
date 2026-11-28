@@ -1,3 +1,5 @@
+> **For reviewers: [our benchmark results (Google Drive)](https://drive.google.com/drive/folders/1PassUmvIM-XnMBTqNdXjhUGqEValf9XG?usp=sharing)**
+
 # Z-buffer rasterization in CUDA: proof of concept
 
 A small benchmark that renders the same scene with five rasterizers and checks that every GPU image is
