@@ -261,8 +261,9 @@ float GpuRasterizer::uploadScene(const Scene& scene) {
     return ms;
 }
 
-GpuFrameTiming GpuRasterizer::render(GpuVersion version) {
+GpuFrameTiming GpuRasterizer::render(GpuVersion version, uint32_t* deviceImage) {
     Impl& s = *impl;
+    uint32_t* const image = deviceImage ? deviceImage : s.image;  // for example a mapped OpenGL pixel buffer
     const int triangleBlocks = blocksFor(s.triangleCount, TRIANGLE_BLOCK_THREADS);
     const int pixelBlocks = blocksFor(s.pixelCount, PIXEL_BLOCK_THREADS);
     const bool haveTriangles = s.triangleCount > 0;
@@ -319,10 +320,10 @@ GpuFrameTiming GpuRasterizer::render(GpuVersion version) {
 
     if (version == GpuVersion::V1TwoPass)
         resolveTriangleIdsKernel<<<pixelBlocks, PIXEL_BLOCK_THREADS>>>(s.triangleIds, s.colors, s.pixelCount,
-                                                                        s.image);
+                                                                        image);
     else
         resolvePackedKernel<<<pixelBlocks, PIXEL_BLOCK_THREADS>>>(s.packed, s.colors, s.pixelCount,
-                                                                   s.triangleIds, s.image);
+                                                                   s.triangleIds, image);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(s.afterResolve));
     CUDA_CHECK(cudaEventSynchronize(s.afterResolve));

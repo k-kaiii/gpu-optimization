@@ -22,6 +22,9 @@
 #ifndef ZBUFFER_CPU_ONLY
 #include "gpu_raster.h"
 #endif
+#ifdef ZBUFFER_WINDOW
+#include "display.h"
+#endif
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -45,6 +48,9 @@ struct Options {
     bool yawSet = false;
     bool cull = true;
     bool skipCpuSingle = false;
+    bool window = false;
+    int windowVersion = 2;
+    bool windowSpin = true;
     std::string outputDirectory = "output";
     std::string csvPath = "results.csv";
 };
@@ -65,7 +71,10 @@ void printUsage() {
         "  --no-cull            keep back faces\n"
         "  --skip-cpu-single    reference = OpenMP (for huge runs; OpenMP is checked equal to single anyway)\n"
         "  --out DIR            image output directory (default output)\n"
-        "  --csv PATH           CSV file to append to (default results.csv, empty string disables)\n");
+        "  --csv PATH           CSV file to append to (default results.csv, empty string disables)\n"
+        "  --window             live view instead of the benchmark (build with -DZBUFFER_WINDOW=ON)\n"
+        "  --version 1|2|3      --window: GPU version to start with (default 2; keys 1/2/3 switch)\n"
+        "  --no-spin            --window: start with the rotation paused (Space toggles)\n");
 }
 
 bool parseOptions(int argc, char** argv, Options& o) {
@@ -96,6 +105,12 @@ bool parseOptions(int argc, char** argv, Options& o) {
         else if (a == "--skip-cpu-single") o.skipCpuSingle = true;
         else if (a == "--out") o.outputDirectory = next();
         else if (a == "--csv") o.csvPath = next();
+        else if (a == "--window") o.window = true;
+        else if (a == "--version") {
+            o.windowVersion = std::stoi(next());
+            if (o.windowVersion < 1 || o.windowVersion > 3) { std::fprintf(stderr, "--version must be 1, 2 or 3\n"); return false; }
+        }
+        else if (a == "--no-spin") o.windowSpin = false;
         else if (a == "--help" || a == "-h") { printUsage(); std::exit(0); }
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return false; }
     }
@@ -220,6 +235,25 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (o.window) {
+#ifdef ZBUFFER_WINDOW
+        DisplayOptions display;
+        display.width = o.width;
+        display.height = o.height;
+        display.yawDegrees = o.yaw;
+        display.pitchDegrees = o.pitch;
+        display.cullBackFaces = o.cull;
+        display.spin = o.windowSpin;
+        display.version = static_cast<GpuVersion>(o.windowVersion);
+        display.sceneLabel = sceneLabel;
+        std::printf("CPU   : %s, %d OpenMP threads\n", cpuBrandString().c_str(), openMPThreadCount());
+        return runDisplayWindow(mesh, display);
+#else
+        std::fprintf(stderr, "--window is not in this build. Configure with -DZBUFFER_WINDOW=ON.\n");
+        return 2;
+#endif
+    }
+
     CameraSettings camera;
     camera.yawDegrees = o.yaw;
     camera.pitchDegrees = o.pitch;
@@ -341,6 +375,11 @@ int main(int argc, char** argv) {
                 << r.rasterMs << ',' << r.resolveMs << ',' << (singleBaseline > 0 ? singleBaseline / r.frameMs : 0.0)
                 << ',' << cpuOpenMPMs / r.frameMs << ',' << (r.checked ? std::to_string(r.mismatches) : "")
                 << ',' << uploadMs << ',' << downloadMs << '\n';
+        }
+        csv.close();  // flushes, so a failed write shows up here
+        if (!csv) {   // not opened (for example open in Excel) or not fully written
+            std::fprintf(stderr, "cannot write %s\n", o.csvPath.c_str());
+            return 1;
         }
     }
     return allMatch ? 0 : 1;
