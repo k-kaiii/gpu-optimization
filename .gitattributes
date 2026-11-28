@@ -1,0 +1,4 @@
+# Scripts need the right line endings on every checkout, whatever core.autocrlf says.
+# cmd.exe can fail to find labels in a batch file with LF endings; bash fails on CRLF.
+*.bat text eol=crlf
+*.sh  text eol=lf

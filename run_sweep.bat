@@ -34,15 +34,18 @@ exit /b 1
 rem Use the default python if it has matplotlib, otherwise the "zbuffer" conda environment.
 set "ZBUFFER_ENV=%USERPROFILE%\anaconda3\envs\zbuffer"
 set "PY=python"
-python -c "import matplotlib" >nul 2>nul || set "PY=%ZBUFFER_ENV%\python.exe"
-"%PY%" -c "import matplotlib" >nul 2>nul || (echo STOPPED: no Python with matplotlib. Run: python -m pip install matplotlib & exit /b 1)
+rem "call" matters: python can be a .bat shim, such as pyenv-win, which would otherwise end this script.
+call python -c "import matplotlib" >nul 2>nul || set "PY=%ZBUFFER_ENV%\python.exe"
+call "%PY%" -c "import matplotlib" >nul 2>nul || (echo STOPPED: no Python with matplotlib. Run: python -m pip install matplotlib & exit /b 1)
 
 rem meshes\dragon_vrip.ply is optional, these two are required.
 for %%M in (stanford-bunny.obj xyzrgb_dragon.obj) do if not exist meshes\%%M (echo STOPPED: missing meshes\%%M, see README.md. & exit /b 1)
 
 echo.
 echo ===== Build
-cmake -S . -B %BUILD% -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DZBUFFER_CPU_ONLY=OFF || (echo STOPPED: configure failed. & exit /b 1)
+rem Build for the GPU in this PC. To override, set CUDA_ARCH first, for example: set CUDA_ARCH=75
+if not defined CUDA_ARCH set "CUDA_ARCH=native"
+cmake -S . -B %BUILD% -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DZBUFFER_CPU_ONLY=OFF -DCMAKE_CUDA_ARCHITECTURES=%CUDA_ARCH% || (echo STOPPED: configure failed. & exit /b 1)
 rem --clean-first: never benchmark an old executable.
 cmake --build %BUILD% --clean-first || (echo STOPPED: build failed. & exit /b 1)
 nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
@@ -80,7 +83,7 @@ echo.
 echo ===== Plot
 rem A conda environment that is not activated needs its DLL folder on PATH.
 if not "%PY%"=="python" set "PATH=%ZBUFFER_ENV%\Library\bin;%PATH%"
-"%PY%" plot_results.py results.csv || (echo FAILED: plot_results.py & set FAILED=1)
+call "%PY%" plot_results.py results.csv || (echo FAILED: plot_results.py & set FAILED=1)
 
 echo.
 if defined FAILED (echo Some steps FAILED. Search console.log for "FAILED". & exit /b 1)

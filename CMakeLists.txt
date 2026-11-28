@@ -39,7 +39,9 @@ if(ZBUFFER_CPU_ONLY)
 endif()
 
 # Live window. Uses an installed GLFW if CMake finds one, otherwise downloads the GLFW 3.4
-# source once into the build folder. Linux also needs the X11 or Wayland development packages.
+# source once into the build folder. On Linux the downloaded GLFW builds both its X11 and Wayland
+# backends, so it needs both sets of development packages. To need only one, pass
+# -DGLFW_BUILD_WAYLAND=OFF or -DGLFW_BUILD_X11=OFF.
 if(ZBUFFER_WINDOW)
     find_package(OpenGL REQUIRED)
     find_package(CUDAToolkit REQUIRED)
