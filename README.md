@@ -74,13 +74,17 @@ zbuffer_bench --mesh meshes/stanford-bunny.obj     # Stanford bunny (.obj or ASC
 
 Example output (CPU-only build on a 2-core cloud machine; with a GPU, three more rows appear):
 ```
-Scene sphere69960 @ 640x480: 69960 input triangles -> 25328 rasterized (44102 back faces culled, ...)
-Fragments 101717 over 89563 covered pixels -> average depth complexity 1.14
+=== Z-buffer rasterization benchmark ===
+Scene        : sphere69960 at 640x480
+Triangles    : 69960 input, 25328 rasterized
+Rejected     : 44102 back faces culled, ...
+Fragments    : 101717 over 89563 covered pixels, average depth complexity 1.14
 
+=== Summary ===
 implementation           frame ms    bin ms    raster   resolve    vs single    vs OpenMP  mismatches
 cpu_single_thread           3.459     ...                                1.0x         0.7x   reference
 cpu_openmp                  2.514     ...                                1.4x         1.0x           0
-Correctness: every implementation matches the CPU reference exactly.
+result                : PASS, every implementation matches the CPU reference exactly
 ```
 
 * **frame ms** is the median over `--iters` frames, measured with CUDA events, and includes clearing, binning,
@@ -146,7 +150,7 @@ Windows 10/11 ships `curl` and `tar`, so the same three commands also work in a 
 
 ## Why the GPU image can match the CPU exactly
 
-All five implementations call the same `sampleTriangle()` in `src/raster_common.h`:
+All five implementations call the same `sample_triangle()` in `src/raster_common.h`:
 
 1. **Fixed-point vertices** (1/256 pixel) and **64-bit integer edge functions**, so coverage is bit-exact on
    both processors.
@@ -178,7 +182,7 @@ This is what lets the report say "0 mismatched pixels" instead of "small floatin
 `run_sweep.bat` runs this after the sweep. To run it alone, from a Command Prompt:
 ```bat
 set PYTHONNOUSERSITE=1
-ncu --set full -f -o v_compare --kernel-id "::regex:v1DepthPass|v1TrianglePass|v2PackedPass|v3Count|v3Scatter|v3TileRaster:4" ^
+ncu --set full -f -o v_compare --kernel-id "::regex:v1_depth_pass|v1_triangle_pass|v2_packed_pass|v3_count|v3_scatter|v3_tile_raster:4" ^
     build\zbuffer_bench.exe --scene sphere --tris 870000 --res 1920x1080 --iters 1 --cpu-iters 1 --csv build\ncu_results.csv --out build\ncu_output
 set PYTHONNOUSERSITE=
 ```
