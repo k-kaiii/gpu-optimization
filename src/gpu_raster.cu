@@ -1,355 +1,767 @@
-// gpu_raster.cu
-// V1: one thread per triangle, 32-bit depth atomicMin, then a second rasterization
-//     pass that records which triangle produced the winning depth, then resolve.
-// V2: one thread per triangle, a single 64-bit atomicMin on (depth << 32) | index,
-//     then resolve. Removes the second rasterization pass (not the resolve pass).
-// V3: bin triangles into 16x16 tiles, one block per tile, one thread per pixel.
-//     Each pixel is owned by exactly one thread, so its depth lives in a register
-//     and NO atomics are needed during rasterization. Shared memory holds batches
-//     of triangles that the whole block tests against.
 #include "gpu_raster.h"
 #include "raster_common.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <cuda_runtime.h>
 #include <thrust/execution_policy.h>
 #include <thrust/scan.h>
-
-#include <cstdio>
-#include <cstdlib>
-#include <sstream>
-
-#define CUDA_CHECK(call)                                                                              \
-    do {                                                                                              \
-        cudaError_t error_ = (call);                                                                  \
-        if (error_ != cudaSuccess) {                                                                  \
-            std::fprintf(stderr, "CUDA error '%s' at %s:%d\n", cudaGetErrorString(error_), __FILE__, \
-                         __LINE__);                                                                   \
-            std::exit(1);                                                                             \
-        }                                                                                             \
-    } while (0)
 
 namespace {
 
 constexpr int TRIANGLE_BLOCK_THREADS = 128;
 constexpr int PIXEL_BLOCK_THREADS = 256;
 constexpr int TILE_SIZE = 16;
-constexpr int TILE_THREADS = TILE_SIZE * TILE_SIZE;  // one thread per pixel of a tile
-constexpr int TILE_BATCH = TILE_THREADS;             // triangles loaded into shared memory at once
+constexpr int TILE_THREADS = TILE_SIZE * TILE_SIZE;
+constexpr int TILE_BATCH = TILE_THREADS;
 
-int blocksFor(int64_t items, int threads) { return (int)((items + threads - 1) / threads); }
+void check_cuda(const char* message) {
+    cudaError_t error = cudaGetLastError();
 
-// ---------------------------------------------------------------- V1
-__global__ void v1DepthPassKernel(const ScreenTriangle* triangles, int triangleCount, int width,
-                                  unsigned int* depthBuffer) {
-    int id = blockIdx.x * blockDim.x + threadIdx.x;
-    if (id >= triangleCount) return;
-    const ScreenTriangle t = triangles[id];
-    for (int y = t.minY; y <= t.maxY; ++y)
-        for (int x = t.minX; x <= t.maxX; ++x) {
-            float depth;
-            if (sampleTriangle(t, x, y, depth)) atomicMin(&depthBuffer[y * width + x], floatBits(depth));
-        }
+    if (error != cudaSuccess) {
+        printf(
+            "Error after %s with a message %s\n",
+            message,
+            cudaGetErrorString(error)
+        );
+        exit(EXIT_FAILURE);
+    }
 }
 
-__global__ void v1TrianglePassKernel(const ScreenTriangle* triangles, int triangleCount, int width,
-                                     const unsigned int* depthBuffer, unsigned int* triangleIds) {
+int blocks_for(
+    int64_t items,
+    int threads
+) {
+    return (int)((items + threads - 1) / threads);
+}
+
+__global__ void v1_depth_pass_kernel(
+    const ScreenTriangle* triangles,
+    int triangle_count,
+    int width,
+    unsigned int* depth_buffer
+) {
     int id = blockIdx.x * blockDim.x + threadIdx.x;
-    if (id >= triangleCount) return;
+
+    if (id >= triangle_count) {
+        return;
+    }
+
     const ScreenTriangle t = triangles[id];
-    for (int y = t.minY; y <= t.maxY; ++y)
-        for (int x = t.minX; x <= t.maxX; ++x) {
+
+    for (int y = t.min_y; y <= t.max_y; ++y) {
+        for (int x = t.min_x; x <= t.max_x; ++x) {
             float depth;
-            if (!sampleTriangle(t, x, y, depth)) continue;
+
+            if (sample_triangle(
+                t,
+                x,
+                y,
+                depth
+            )) {
+                atomicMin(
+                    &depth_buffer[y * width + x],
+                    float_bits(depth)
+                );
+            }
+        }
+    }
+}
+
+__global__ void v1_triangle_pass_kernel(
+    const ScreenTriangle* triangles,
+    int triangle_count,
+    int width,
+    const unsigned int* depth_buffer,
+    unsigned int* triangle_ids
+) {
+    int id = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (id >= triangle_count) {
+        return;
+    }
+
+    const ScreenTriangle t = triangles[id];
+
+    for (int y = t.min_y; y <= t.max_y; ++y) {
+        for (int x = t.min_x; x <= t.max_x; ++x) {
+            float depth;
+
+            if (!sample_triangle(
+                t,
+                x,
+                y,
+                depth
+            )) {
+                continue;
+            }
+
             int pixel = y * width + x;
-            // Several triangles can tie on the winning depth: lowest index wins, same as the CPU.
-            if (floatBits(depth) == depthBuffer[pixel]) atomicMin(&triangleIds[pixel], (unsigned int)id);
+
+            if (float_bits(depth) == depth_buffer[pixel]) {
+                atomicMin(
+                    &triangle_ids[pixel],
+                    (unsigned int)id
+                );
+            }
         }
+    }
 }
 
-__global__ void resolveTriangleIdsKernel(const unsigned int* triangleIds, const uint32_t* colors, int pixelCount,
-                                         uint32_t* image) {
+__global__ void resolve_triangle_ids_kernel(
+    const unsigned int* triangle_ids,
+    const uint32_t* colors,
+    int pixel_count,
+    uint32_t* image
+) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= pixelCount) return;
-    unsigned int id = triangleIds[i];
+
+    if (i >= pixel_count) {
+        return;
+    }
+
+    unsigned int id = triangle_ids[i];
     image[i] = id == NO_TRIANGLE ? BACKGROUND_COLOR : colors[id];
 }
 
-// ---------------------------------------------------------------- V2
-__global__ void v2PackedPassKernel(const ScreenTriangle* triangles, int triangleCount, int width,
-                                   unsigned long long* packed) {
+__global__ void v2_packed_pass_kernel(
+    const ScreenTriangle* triangles,
+    int triangle_count,
+    int width,
+    unsigned long long* packed
+) {
     int id = blockIdx.x * blockDim.x + threadIdx.x;
-    if (id >= triangleCount) return;
+
+    if (id >= triangle_count) {
+        return;
+    }
+
     const ScreenTriangle t = triangles[id];
-    for (int y = t.minY; y <= t.maxY; ++y)
-        for (int x = t.minX; x <= t.maxX; ++x) {
+
+    for (int y = t.min_y; y <= t.max_y; ++y) {
+        for (int x = t.min_x; x <= t.max_x; ++x) {
             float depth;
-            if (sampleTriangle(t, x, y, depth))
-                atomicMin(&packed[y * width + x], (unsigned long long)packDepthAndTriangle(depth, (uint32_t)id));
+
+            if (sample_triangle(
+                t,
+                x,
+                y,
+                depth
+            )) {
+                atomicMin(
+                    &packed[y * width + x],
+                    (unsigned long long)pack_depth_and_triangle(
+                        depth,
+                        (uint32_t)id
+                    )
+                );
+            }
         }
+    }
 }
 
-__global__ void resolvePackedKernel(const unsigned long long* packed, const uint32_t* colors, int pixelCount,
-                                    unsigned int* triangleIds, uint32_t* image) {
+__global__ void resolve_packed_kernel(
+    const unsigned long long* packed,
+    const uint32_t* colors,
+    int pixel_count,
+    unsigned int* triangle_ids,
+    uint32_t* image
+) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= pixelCount) return;
+
+    if (i >= pixel_count) {
+        return;
+    }
+
     unsigned int id = (unsigned int)(packed[i] & 0xFFFFFFFFull);
-    triangleIds[i] = id;
+    triangle_ids[i] = id;
     image[i] = id == NO_TRIANGLE ? BACKGROUND_COLOR : colors[id];
 }
 
-// ---------------------------------------------------------------- V3
-__global__ void v3CountKernel(const ScreenTriangle* triangles, int triangleCount, int tilesX,
-                              unsigned int* tileCounts) {
+__global__ void v3_count_kernel(
+    const ScreenTriangle* triangles,
+    int triangle_count,
+    int tiles_x,
+    unsigned int* tile_counts
+) {
     int id = blockIdx.x * blockDim.x + threadIdx.x;
-    if (id >= triangleCount) return;
+
+    if (id >= triangle_count) {
+        return;
+    }
+
     const ScreenTriangle t = triangles[id];
-    for (int ty = t.minY / TILE_SIZE; ty <= t.maxY / TILE_SIZE; ++ty)
-        for (int tx = t.minX / TILE_SIZE; tx <= t.maxX / TILE_SIZE; ++tx) atomicAdd(&tileCounts[ty * tilesX + tx], 1u);
+
+    for (int ty = t.min_y / TILE_SIZE; ty <= t.max_y / TILE_SIZE; ++ty) {
+        for (int tx = t.min_x / TILE_SIZE; tx <= t.max_x / TILE_SIZE; ++tx) {
+            atomicAdd(
+                &tile_counts[ty * tiles_x + tx],
+                1u
+            );
+        }
+    }
 }
 
-__global__ void v3ScatterKernel(const ScreenTriangle* triangles, int triangleCount, int tilesX,
-                                const unsigned int* tileOffsets, unsigned int* tileCursors,
-                                unsigned int* tileList) {
+__global__ void v3_scatter_kernel(
+    const ScreenTriangle* triangles,
+    int triangle_count,
+    int tiles_x,
+    const unsigned int* tile_offsets,
+    unsigned int* tile_cursors,
+    unsigned int* tile_list
+) {
     int id = blockIdx.x * blockDim.x + threadIdx.x;
-    if (id >= triangleCount) return;
+
+    if (id >= triangle_count) {
+        return;
+    }
+
     const ScreenTriangle t = triangles[id];
-    for (int ty = t.minY / TILE_SIZE; ty <= t.maxY / TILE_SIZE; ++ty)
-        for (int tx = t.minX / TILE_SIZE; tx <= t.maxX / TILE_SIZE; ++tx) {
-            int tile = ty * tilesX + tx;
-            unsigned int slot = atomicAdd(&tileCursors[tile], 1u);
-            tileList[tileOffsets[tile] + slot] = (unsigned int)id;  // order inside a tile is not deterministic,
-        }                                                           // but min() on the packed value does not care
+
+    for (int ty = t.min_y / TILE_SIZE; ty <= t.max_y / TILE_SIZE; ++ty) {
+        for (int tx = t.min_x / TILE_SIZE; tx <= t.max_x / TILE_SIZE; ++tx) {
+            int tile = ty * tiles_x + tx;
+            unsigned int slot = atomicAdd(
+                &tile_cursors[tile],
+                1u
+            );
+            tile_list[tile_offsets[tile] + slot] = (unsigned int)id;
+        }
+    }
 }
 
-__global__ void __launch_bounds__(TILE_THREADS)
-v3TileRasterKernel(const ScreenTriangle* triangles, const unsigned int* tileCounts,
-                   const unsigned int* tileOffsets, const unsigned int* tileList, int width, int height,
-                   int tilesX, unsigned long long* packed) {
+__global__ void __launch_bounds__(TILE_THREADS) v3_tile_raster_kernel(
+    const ScreenTriangle* triangles,
+    const unsigned int* tile_counts,
+    const unsigned int* tile_offsets,
+    const unsigned int* tile_list,
+    int width,
+    int height,
+    int tiles_x,
+    unsigned long long* packed
+) {
     __shared__ ScreenTriangle batch[TILE_BATCH];
-    __shared__ unsigned int batchIds[TILE_BATCH];
-
+    __shared__ unsigned int batch_ids[TILE_BATCH];
     const int tile = blockIdx.x;
-    const int px = (tile % tilesX) * TILE_SIZE + (threadIdx.x % TILE_SIZE);
-    const int py = (tile / tilesX) * TILE_SIZE + (threadIdx.x / TILE_SIZE);
-    const bool insideScreen = px < width && py < height;
-    const unsigned int count = tileCounts[tile];
-    const unsigned int start = tileOffsets[tile];
+    const int px = (tile % tiles_x) * TILE_SIZE + (threadIdx.x % TILE_SIZE);
+    const int py = (tile / tiles_x) * TILE_SIZE + (threadIdx.x / TILE_SIZE);
+    const bool inside_screen = px < width && py < height;
+    const unsigned int count = tile_counts[tile];
+    const unsigned int start = tile_offsets[tile];
+    unsigned long long best = EMPTY_PACKED;
 
-    unsigned long long best = EMPTY_PACKED;  // this pixel's depth + triangle, kept in a register
     for (unsigned int base = 0; base < count; base += TILE_BATCH) {
-        const unsigned int batchSize = min((unsigned int)TILE_BATCH, count - base);
-        if (threadIdx.x < batchSize) {
-            unsigned int id = tileList[start + base + threadIdx.x];
-            batchIds[threadIdx.x] = id;
+        const unsigned int batch_size = min(
+            (unsigned int)TILE_BATCH,
+            count - base
+        );
+
+        if (threadIdx.x < batch_size) {
+            unsigned int id = tile_list[start + base + threadIdx.x];
+            batch_ids[threadIdx.x] = id;
             batch[threadIdx.x] = triangles[id];
         }
+
         __syncthreads();
-        if (insideScreen) {
-            for (unsigned int i = 0; i < batchSize; ++i) {
+
+        if (inside_screen) {
+            for (unsigned int i = 0; i < batch_size; ++i) {
                 float depth;
-                if (sampleTriangle(batch[i], px, py, depth)) {
-                    unsigned long long value = packDepthAndTriangle(depth, batchIds[i]);
-                    if (value < best) best = value;
+
+                if (sample_triangle(
+                    batch[i],
+                    px,
+                    py,
+                    depth
+                )) {
+                    unsigned long long value = pack_depth_and_triangle(
+                        depth,
+                        batch_ids[i]
+                    );
+
+                    if (value < best) {
+                        best = value;
+                    }
                 }
             }
         }
+
         __syncthreads();
     }
-    if (insideScreen) packed[py * width + px] = best;  // one write per pixel, no clear needed
+
+    if (inside_screen) {
+        packed[py * width + px] = best;
+    }
 }
 
-}  // namespace
+}
 
 struct GpuRasterizer::Impl {
-    int width = 0, height = 0, pixelCount = 0;
-    int tilesX = 0, tilesY = 0, tileCount = 0;
-    int triangleCount = 0, triangleCapacity = 0;
-    uint64_t tileListCapacity = 0, tileListEntries = 0;
-
+    int width = 0, height = 0, pixel_count = 0;
+    int tiles_x = 0, tiles_y = 0, tile_count = 0;
+    int triangle_count = 0, triangle_capacity = 0;
+    uint64_t tile_list_capacity = 0, tile_list_entries = 0;
     ScreenTriangle* triangles = nullptr;
     uint32_t* colors = nullptr;
-    unsigned int* depthBuffer = nullptr;
-    unsigned int* triangleIds = nullptr;
+    unsigned int* depth_buffer = nullptr;
+    unsigned int* triangle_ids = nullptr;
     unsigned long long* packed = nullptr;
     uint32_t* image = nullptr;
-    unsigned int* tileCounts = nullptr;
-    unsigned int* tileOffsets = nullptr;
-    unsigned int* tileCursors = nullptr;
-    unsigned int* tileList = nullptr;
-
-    cudaEvent_t start{}, afterBinning{}, afterRaster{}, afterResolve{};
+    unsigned int* tile_counts = nullptr;
+    unsigned int* tile_offsets = nullptr;
+    unsigned int* tile_cursors = nullptr;
+    unsigned int* tile_list = nullptr;
+    cudaEvent_t start{}, after_binning{}, after_raster{}, after_resolve{};
 };
 
-GpuRasterizer::GpuRasterizer(int width, int height) : impl(new Impl) {
+GpuRasterizer::GpuRasterizer(
+    int width,
+    int height
+) : impl(new Impl) {
     Impl& s = *impl;
     s.width = width;
     s.height = height;
-    s.pixelCount = width * height;
-    s.tilesX = (width + TILE_SIZE - 1) / TILE_SIZE;
-    s.tilesY = (height + TILE_SIZE - 1) / TILE_SIZE;
-    s.tileCount = s.tilesX * s.tilesY;
-    int deviceCount = 0;
-    cudaError_t probe = cudaGetDeviceCount(&deviceCount);
-    if (probe != cudaSuccess || deviceCount == 0) {
-        std::fprintf(stderr,
-                     "No usable NVIDIA GPU (%s).\nUpdate the NVIDIA driver, or build the CPU-only version with "
-                     "-DZBUFFER_CPU_ONLY=ON.\n",
-                     probe != cudaSuccess ? cudaGetErrorString(probe) : "no devices found");
-        std::exit(1);
+    s.pixel_count = width * height;
+    s.tiles_x = (width + TILE_SIZE - 1) / TILE_SIZE;
+    s.tiles_y = (height + TILE_SIZE - 1) / TILE_SIZE;
+    s.tile_count = s.tiles_x * s.tiles_y;
+    int device_count = 0;
+    cudaError_t probe = cudaGetDeviceCount(&device_count);
+
+    if (probe != cudaSuccess || device_count == 0) {
+        printf(
+            "Error after looking for a GPU with a message %s, update the NVIDIA driver or build the CPU-only version with -DZBUFFER_CPU_ONLY=ON\n",
+            probe != cudaSuccess ? cudaGetErrorString(probe) : "no devices found"
+        );
+        exit(EXIT_FAILURE);
     }
-    CUDA_CHECK(cudaSetDevice(0));
-    CUDA_CHECK(cudaMalloc(&s.depthBuffer, sizeof(unsigned int) * s.pixelCount));
-    CUDA_CHECK(cudaMalloc(&s.triangleIds, sizeof(unsigned int) * s.pixelCount));
-    CUDA_CHECK(cudaMalloc(&s.packed, sizeof(unsigned long long) * s.pixelCount));
-    CUDA_CHECK(cudaMalloc(&s.image, sizeof(uint32_t) * s.pixelCount));
-    CUDA_CHECK(cudaMalloc(&s.tileCounts, sizeof(unsigned int) * s.tileCount));
-    CUDA_CHECK(cudaMalloc(&s.tileOffsets, sizeof(unsigned int) * s.tileCount));
-    CUDA_CHECK(cudaMalloc(&s.tileCursors, sizeof(unsigned int) * s.tileCount));
-    CUDA_CHECK(cudaEventCreate(&s.start));
-    CUDA_CHECK(cudaEventCreate(&s.afterBinning));
-    CUDA_CHECK(cudaEventCreate(&s.afterRaster));
-    CUDA_CHECK(cudaEventCreate(&s.afterResolve));
+
+    cudaSetDevice(0);
+    check_cuda("Device selection 1");
+    cudaMalloc(
+        &s.depth_buffer,
+        sizeof(unsigned int) * s.pixel_count
+    );
+    check_cuda("Allocation 1");
+    cudaMalloc(
+        &s.triangle_ids,
+        sizeof(unsigned int) * s.pixel_count
+    );
+    check_cuda("Allocation 2");
+    cudaMalloc(
+        &s.packed,
+        sizeof(unsigned long long) * s.pixel_count
+    );
+    check_cuda("Allocation 3");
+    cudaMalloc(
+        &s.image,
+        sizeof(uint32_t) * s.pixel_count
+    );
+    check_cuda("Allocation 4");
+    cudaMalloc(
+        &s.tile_counts,
+        sizeof(unsigned int) * s.tile_count
+    );
+    check_cuda("Allocation 5");
+    cudaMalloc(
+        &s.tile_offsets,
+        sizeof(unsigned int) * s.tile_count
+    );
+    check_cuda("Allocation 6");
+    cudaMalloc(
+        &s.tile_cursors,
+        sizeof(unsigned int) * s.tile_count
+    );
+    check_cuda("Allocation 7");
+    cudaEventCreate(&s.start);
+    check_cuda("Event 1");
+    cudaEventCreate(&s.after_binning);
+    check_cuda("Event 2");
+    cudaEventCreate(&s.after_raster);
+    check_cuda("Event 3");
+    cudaEventCreate(&s.after_resolve);
+    check_cuda("Event 4");
 }
 
 GpuRasterizer::~GpuRasterizer() {
     Impl& s = *impl;
-    cudaFree(s.triangles); cudaFree(s.colors); cudaFree(s.depthBuffer); cudaFree(s.triangleIds);
-    cudaFree(s.packed); cudaFree(s.image); cudaFree(s.tileCounts); cudaFree(s.tileOffsets);
-    cudaFree(s.tileCursors); cudaFree(s.tileList);
-    cudaEventDestroy(s.start); cudaEventDestroy(s.afterBinning);
-    cudaEventDestroy(s.afterRaster); cudaEventDestroy(s.afterResolve);
+    cudaFree(s.triangles);
+    check_cuda("Free 1");
+    cudaFree(s.colors);
+    check_cuda("Free 2");
+    cudaFree(s.depth_buffer);
+    check_cuda("Free 3");
+    cudaFree(s.triangle_ids);
+    check_cuda("Free 4");
+    cudaFree(s.packed);
+    check_cuda("Free 5");
+    cudaFree(s.image);
+    check_cuda("Free 6");
+    cudaFree(s.tile_counts);
+    check_cuda("Free 7");
+    cudaFree(s.tile_offsets);
+    check_cuda("Free 8");
+    cudaFree(s.tile_cursors);
+    check_cuda("Free 9");
+    cudaFree(s.tile_list);
+    check_cuda("Free 10");
+    cudaEventDestroy(s.start);
+    check_cuda("Destroy 1");
+    cudaEventDestroy(s.after_binning);
+    check_cuda("Destroy 2");
+    cudaEventDestroy(s.after_raster);
+    check_cuda("Destroy 3");
+    cudaEventDestroy(s.after_resolve);
+    check_cuda("Destroy 4");
 }
 
-std::string GpuRasterizer::deviceDescription() const {
+std::string GpuRasterizer::device_description() const {
     int device = 0;
     cudaDeviceProp properties{};
-    CUDA_CHECK(cudaGetDevice(&device));
-    CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
-    int runtimeVersion = 0, driverVersion = 0;
-    cudaRuntimeGetVersion(&runtimeVersion);
-    cudaDriverGetVersion(&driverVersion);
-    std::ostringstream out;
-    out << properties.name << " (compute capability " << properties.major << "." << properties.minor << ", "
-        << properties.multiProcessorCount << " streaming multiprocessors, "
-        << (properties.totalGlobalMem >> 20) << " MiB, runtime " << runtimeVersion / 1000 << "."
-        << (runtimeVersion % 1000) / 10 << ", driver supports " << driverVersion / 1000 << "."
-        << (driverVersion % 1000) / 10 << ")";
-    return out.str();
+    cudaGetDevice(&device);
+    check_cuda("Device query 1");
+    cudaGetDeviceProperties(
+        &properties,
+        device
+    );
+    check_cuda("Device query 2");
+    int runtime_version = 0;
+    int driver_version = 0;
+    cudaRuntimeGetVersion(&runtime_version);
+    check_cuda("Version query 1");
+    cudaDriverGetVersion(&driver_version);
+    check_cuda("Version query 2");
+    char description[512];
+    snprintf(
+        description,
+        sizeof(description),
+        "%s (compute capability %d.%d, %d streaming multiprocessors, %zu MiB, runtime %d.%d, driver supports %d.%d)",
+        properties.name,
+        properties.major,
+        properties.minor,
+        properties.multiProcessorCount,
+        (size_t)(properties.totalGlobalMem >> 20),
+        runtime_version / 1000,
+        (runtime_version % 1000) / 10,
+        driver_version / 1000,
+        (driver_version % 1000) / 10
+    );
+
+    return description;
 }
 
-float GpuRasterizer::uploadScene(const Scene& scene) {
+float GpuRasterizer::upload_scene(const Scene& scene) {
     Impl& s = *impl;
-    s.triangleCount = (int)scene.triangles.size();
-    if (s.triangleCount > s.triangleCapacity) {
+    s.triangle_count = (int)scene.triangles.size();
+
+    if (s.triangle_count > s.triangle_capacity) {
         cudaFree(s.triangles);
+        check_cuda("Free 11");
         cudaFree(s.colors);
-        CUDA_CHECK(cudaMalloc(&s.triangles, sizeof(ScreenTriangle) * s.triangleCount));
-        CUDA_CHECK(cudaMalloc(&s.colors, sizeof(uint32_t) * s.triangleCount));
-        s.triangleCapacity = s.triangleCount;
+        check_cuda("Free 12");
+        cudaMalloc(
+            &s.triangles,
+            sizeof(ScreenTriangle) * s.triangle_count
+        );
+        check_cuda("Allocation 8");
+        cudaMalloc(
+            &s.colors,
+            sizeof(uint32_t) * s.triangle_count
+        );
+        check_cuda("Allocation 9");
+        s.triangle_capacity = s.triangle_count;
     }
-    CUDA_CHECK(cudaEventRecord(s.start));
-    if (s.triangleCount > 0) {
-        CUDA_CHECK(cudaMemcpy(s.triangles, scene.triangles.data(), sizeof(ScreenTriangle) * s.triangleCount,
-                              cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(s.colors, scene.colors.data(), sizeof(uint32_t) * s.triangleCount,
-                              cudaMemcpyHostToDevice));
+
+    cudaEventRecord(s.start);
+    check_cuda("Recording 1");
+
+    if (s.triangle_count > 0) {
+        cudaMemcpy(
+            s.triangles,
+            scene.triangles.data(),
+            sizeof(ScreenTriangle) * s.triangle_count,
+            cudaMemcpyHostToDevice
+        );
+        check_cuda("Copy 1");
+        cudaMemcpy(
+            s.colors,
+            scene.colors.data(),
+            sizeof(uint32_t) * s.triangle_count,
+            cudaMemcpyHostToDevice
+        );
+        check_cuda("Copy 2");
     }
-    CUDA_CHECK(cudaEventRecord(s.afterResolve));
-    CUDA_CHECK(cudaEventSynchronize(s.afterResolve));
+
+    cudaEventRecord(s.after_resolve);
+    check_cuda("Recording 2");
+    cudaEventSynchronize(s.after_resolve);
+    check_cuda("Stop 1");
     float ms = 0;
-    CUDA_CHECK(cudaEventElapsedTime(&ms, s.start, s.afterResolve));
+    cudaEventElapsedTime(
+        &ms,
+        s.start,
+        s.after_resolve
+    );
+    check_cuda("Duration 1");
+
     return ms;
 }
 
-GpuFrameTiming GpuRasterizer::render(GpuVersion version, uint32_t* deviceImage) {
+GpuFrameTiming GpuRasterizer::render(
+    GpuVersion version,
+    uint32_t* device_image
+) {
     Impl& s = *impl;
-    uint32_t* const image = deviceImage ? deviceImage : s.image;  // for example a mapped OpenGL pixel buffer
-    const int triangleBlocks = blocksFor(s.triangleCount, TRIANGLE_BLOCK_THREADS);
-    const int pixelBlocks = blocksFor(s.pixelCount, PIXEL_BLOCK_THREADS);
-    const bool haveTriangles = s.triangleCount > 0;
+    uint32_t* const image = device_image ? device_image : s.image;
+    const int triangle_blocks = blocks_for(
+        s.triangle_count,
+        TRIANGLE_BLOCK_THREADS
+    );
+    const int pixel_blocks = blocks_for(
+        s.pixel_count,
+        PIXEL_BLOCK_THREADS
+    );
+    const bool have_triangles = s.triangle_count > 0;
+    cudaEventRecord(s.start);
+    check_cuda("Recording 3");
 
-    CUDA_CHECK(cudaEventRecord(s.start));
-    if (version == GpuVersion::V3TileBinning) {
-        CUDA_CHECK(cudaMemset(s.tileCounts, 0, sizeof(unsigned int) * s.tileCount));
-        CUDA_CHECK(cudaMemset(s.tileCursors, 0, sizeof(unsigned int) * s.tileCount));
-        if (haveTriangles)
-            v3CountKernel<<<triangleBlocks, TRIANGLE_BLOCK_THREADS>>>(s.triangles, s.triangleCount, s.tilesX,
-                                                                      s.tileCounts);
-        thrust::exclusive_scan(thrust::device, s.tileCounts, s.tileCounts + s.tileCount, s.tileOffsets);
-        unsigned int lastOffset = 0, lastCount = 0;  // total list size, needed to size the list buffer
-        CUDA_CHECK(cudaMemcpy(&lastOffset, s.tileOffsets + s.tileCount - 1, sizeof(unsigned int),
-                              cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(&lastCount, s.tileCounts + s.tileCount - 1, sizeof(unsigned int),
-                              cudaMemcpyDeviceToHost));
-        s.tileListEntries = (uint64_t)lastOffset + lastCount;
-        if (s.tileListEntries > s.tileListCapacity) {  // grows during the warm-up frame only
-            cudaFree(s.tileList);
-            s.tileListCapacity = s.tileListEntries + s.tileListEntries / 4 + 1024;
-            CUDA_CHECK(cudaMalloc(&s.tileList, sizeof(unsigned int) * s.tileListCapacity));
+    if (version == GpuVersion::V3_TILE_BINNING) {
+        cudaMemset(
+            s.tile_counts,
+            0,
+            sizeof(unsigned int) * s.tile_count
+        );
+        check_cuda("Memset 1");
+        cudaMemset(
+            s.tile_cursors,
+            0,
+            sizeof(unsigned int) * s.tile_count
+        );
+        check_cuda("Memset 2");
+
+        if (have_triangles) {
+            v3_count_kernel<<<triangle_blocks, TRIANGLE_BLOCK_THREADS>>>(
+                s.triangles,
+                s.triangle_count,
+                s.tiles_x,
+                s.tile_counts
+            );
+            check_cuda("Launching 1");
         }
-        if (haveTriangles)
-            v3ScatterKernel<<<triangleBlocks, TRIANGLE_BLOCK_THREADS>>>(s.triangles, s.triangleCount, s.tilesX,
-                                                                        s.tileOffsets, s.tileCursors, s.tileList);
+
+        thrust::exclusive_scan(
+            thrust::device,
+            s.tile_counts,
+            s.tile_counts + s.tile_count,
+            s.tile_offsets
+        );
+        check_cuda("Scan 1");
+        unsigned int last_offset = 0;
+        unsigned int last_count = 0;
+        cudaMemcpy(
+            &last_offset,
+            s.tile_offsets + s.tile_count - 1,
+            sizeof(unsigned int),
+            cudaMemcpyDeviceToHost
+        );
+        check_cuda("Copy 3");
+        cudaMemcpy(
+            &last_count,
+            s.tile_counts + s.tile_count - 1,
+            sizeof(unsigned int),
+            cudaMemcpyDeviceToHost
+        );
+        check_cuda("Copy 4");
+        s.tile_list_entries = (uint64_t)last_offset + last_count;
+
+        if (s.tile_list_entries > s.tile_list_capacity) {
+            cudaFree(s.tile_list);
+            check_cuda("Free 13");
+            s.tile_list_capacity = s.tile_list_entries + s.tile_list_entries / 4 + 1024;
+            cudaMalloc(
+                &s.tile_list,
+                sizeof(unsigned int) * s.tile_list_capacity
+            );
+            check_cuda("Allocation 10");
+        }
+
+        if (have_triangles) {
+            v3_scatter_kernel<<<triangle_blocks, TRIANGLE_BLOCK_THREADS>>>(
+                s.triangles,
+                s.triangle_count,
+                s.tiles_x,
+                s.tile_offsets,
+                s.tile_cursors,
+                s.tile_list
+            );
+            check_cuda("Launching 2");
+        }
     }
-    CUDA_CHECK(cudaEventRecord(s.afterBinning));
+
+    cudaEventRecord(s.after_binning);
+    check_cuda("Recording 4");
 
     switch (version) {
-        case GpuVersion::V1TwoPass:
-            CUDA_CHECK(cudaMemset(s.depthBuffer, 0xFF, sizeof(unsigned int) * s.pixelCount));
-            CUDA_CHECK(cudaMemset(s.triangleIds, 0xFF, sizeof(unsigned int) * s.pixelCount));
-            if (haveTriangles) {
-                v1DepthPassKernel<<<triangleBlocks, TRIANGLE_BLOCK_THREADS>>>(s.triangles, s.triangleCount,
-                                                                              s.width, s.depthBuffer);
-                v1TrianglePassKernel<<<triangleBlocks, TRIANGLE_BLOCK_THREADS>>>(
-                    s.triangles, s.triangleCount, s.width, s.depthBuffer, s.triangleIds);
+        case GpuVersion::V1_TWO_PASS:
+            cudaMemset(
+                s.depth_buffer,
+                0xFF,
+                sizeof(unsigned int) * s.pixel_count
+            );
+            check_cuda("Memset 3");
+            cudaMemset(
+                s.triangle_ids,
+                0xFF,
+                sizeof(unsigned int) * s.pixel_count
+            );
+            check_cuda("Memset 4");
+
+            if (have_triangles) {
+                v1_depth_pass_kernel<<<triangle_blocks, TRIANGLE_BLOCK_THREADS>>>(
+                    s.triangles,
+                    s.triangle_count,
+                    s.width,
+                    s.depth_buffer
+                );
+                check_cuda("Launching 3");
+                v1_triangle_pass_kernel<<<triangle_blocks, TRIANGLE_BLOCK_THREADS>>>(
+                    s.triangles,
+                    s.triangle_count,
+                    s.width,
+                    s.depth_buffer,
+                    s.triangle_ids
+                );
+                check_cuda("Launching 4");
             }
+
             break;
-        case GpuVersion::V2PackedAtomic:
-            CUDA_CHECK(cudaMemset(s.packed, 0xFF, sizeof(unsigned long long) * s.pixelCount));
-            if (haveTriangles)
-                v2PackedPassKernel<<<triangleBlocks, TRIANGLE_BLOCK_THREADS>>>(s.triangles, s.triangleCount,
-                                                                               s.width, s.packed);
+        case GpuVersion::V2_PACKED_ATOMIC:
+            cudaMemset(
+                s.packed,
+                0xFF,
+                sizeof(unsigned long long) * s.pixel_count
+            );
+            check_cuda("Memset 5");
+
+            if (have_triangles) {
+                v2_packed_pass_kernel<<<triangle_blocks, TRIANGLE_BLOCK_THREADS>>>(
+                    s.triangles,
+                    s.triangle_count,
+                    s.width,
+                    s.packed
+                );
+                check_cuda("Launching 5");
+            }
+
             break;
-        case GpuVersion::V3TileBinning:
-            v3TileRasterKernel<<<s.tileCount, TILE_THREADS>>>(s.triangles, s.tileCursors, s.tileOffsets,
-                                                              s.tileList, s.width, s.height, s.tilesX, s.packed);
+        case GpuVersion::V3_TILE_BINNING:
+            v3_tile_raster_kernel<<<s.tile_count, TILE_THREADS>>>(
+                s.triangles,
+                s.tile_cursors,
+                s.tile_offsets,
+                s.tile_list,
+                s.width,
+                s.height,
+                s.tiles_x,
+                s.packed
+            );
+            check_cuda("Launching 6");
             break;
     }
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaEventRecord(s.afterRaster));
 
-    if (version == GpuVersion::V1TwoPass)
-        resolveTriangleIdsKernel<<<pixelBlocks, PIXEL_BLOCK_THREADS>>>(s.triangleIds, s.colors, s.pixelCount,
-                                                                        image);
-    else
-        resolvePackedKernel<<<pixelBlocks, PIXEL_BLOCK_THREADS>>>(s.packed, s.colors, s.pixelCount,
-                                                                   s.triangleIds, image);
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaEventRecord(s.afterResolve));
-    CUDA_CHECK(cudaEventSynchronize(s.afterResolve));
+    cudaEventRecord(s.after_raster);
+    check_cuda("Recording 5");
 
+    if (version == GpuVersion::V1_TWO_PASS) {
+        resolve_triangle_ids_kernel<<<pixel_blocks, PIXEL_BLOCK_THREADS>>>(
+            s.triangle_ids,
+            s.colors,
+            s.pixel_count,
+            image
+        );
+        check_cuda("Launching 7");
+    } else {
+        resolve_packed_kernel<<<pixel_blocks, PIXEL_BLOCK_THREADS>>>(
+            s.packed,
+            s.colors,
+            s.pixel_count,
+            s.triangle_ids,
+            image
+        );
+        check_cuda("Launching 8");
+    }
+
+    cudaEventRecord(s.after_resolve);
+    check_cuda("Recording 6");
+    cudaEventSynchronize(s.after_resolve);
+    check_cuda("Stop 2");
     GpuFrameTiming timing;
-    CUDA_CHECK(cudaEventElapsedTime(&timing.totalMs, s.start, s.afterResolve));
-    CUDA_CHECK(cudaEventElapsedTime(&timing.binMs, s.start, s.afterBinning));
-    CUDA_CHECK(cudaEventElapsedTime(&timing.rasterMs, s.afterBinning, s.afterRaster));
-    CUDA_CHECK(cudaEventElapsedTime(&timing.resolveMs, s.afterRaster, s.afterResolve));
+    cudaEventElapsedTime(
+        &timing.total_ms,
+        s.start,
+        s.after_resolve
+    );
+    check_cuda("Duration 2");
+    cudaEventElapsedTime(
+        &timing.bin_ms,
+        s.start,
+        s.after_binning
+    );
+    check_cuda("Duration 3");
+    cudaEventElapsedTime(
+        &timing.raster_ms,
+        s.after_binning,
+        s.after_raster
+    );
+    check_cuda("Duration 4");
+    cudaEventElapsedTime(
+        &timing.resolve_ms,
+        s.after_raster,
+        s.after_resolve
+    );
+    check_cuda("Duration 5");
+
     return timing;
 }
 
-float GpuRasterizer::download(std::vector<uint32_t>& triangleIds, std::vector<uint32_t>& image) {
+float GpuRasterizer::download(
+    std::vector<uint32_t>& triangle_ids,
+    std::vector<uint32_t>& image
+) {
     Impl& s = *impl;
-    triangleIds.resize(s.pixelCount);
-    image.resize(s.pixelCount);
-    CUDA_CHECK(cudaEventRecord(s.start));
-    CUDA_CHECK(cudaMemcpy(image.data(), s.image, sizeof(uint32_t) * s.pixelCount, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaEventRecord(s.afterResolve));
-    CUDA_CHECK(cudaEventSynchronize(s.afterResolve));
-    // The triangle index buffer is only needed for the correctness check, so it is not timed.
-    CUDA_CHECK(cudaMemcpy(triangleIds.data(), s.triangleIds, sizeof(unsigned int) * s.pixelCount,
-                          cudaMemcpyDeviceToHost));
+    triangle_ids.resize(s.pixel_count);
+    image.resize(s.pixel_count);
+    cudaEventRecord(s.start);
+    check_cuda("Recording 7");
+    cudaMemcpy(
+        image.data(),
+        s.image,
+        sizeof(uint32_t) * s.pixel_count,
+        cudaMemcpyDeviceToHost
+    );
+    check_cuda("Copy 5");
+    cudaEventRecord(s.after_resolve);
+    check_cuda("Recording 8");
+    cudaEventSynchronize(s.after_resolve);
+    check_cuda("Stop 3");
+    cudaMemcpy(
+        triangle_ids.data(),
+        s.triangle_ids,
+        sizeof(unsigned int) * s.pixel_count,
+        cudaMemcpyDeviceToHost
+    );
+    check_cuda("Copy 6");
     float ms = 0;
-    CUDA_CHECK(cudaEventElapsedTime(&ms, s.start, s.afterResolve));
+    cudaEventElapsedTime(
+        &ms,
+        s.start,
+        s.after_resolve
+    );
+    check_cuda("Duration 6");
+
     return ms;
 }
 
-uint64_t GpuRasterizer::lastTileListEntries() const { return impl->tileListEntries; }
+uint64_t GpuRasterizer::last_tile_list_entries() const {
+    return impl->tile_list_entries;
+}

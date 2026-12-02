@@ -13,27 +13,27 @@ The script is described below in 8 groups, in file order. If you edit the script
 
 | Group | What it does | Lines |
 |---|---|---|
-| 1 | [Header](#1-header) | 1-10 |
-| 2 | [Logging](#2-logging) | 12-16 |
-| 3 | [Setup](#3-setup) | 18-42 |
-| 4 | [Build](#4-build) | 44-51 |
-| 5 | [Sweep](#5-sweep) | 53-68 |
-| 6 | [Profile](#6-profile) | 70-80 |
-| 7 | [Plot](#7-plot) | 82-86 |
-| 8 | [Result and the `:run` subroutine](#8-result-and-the-run-subroutine) | 88-98 |
+| 1 | [Header](#1-header) | 1-5 |
+| 2 | [Logging](#2-logging) | 7-9 |
+| 3 | [Setup](#3-setup) | 11-31 |
+| 4 | [Build](#4-build) | 33-38 |
+| 5 | [Sweep](#5-sweep) | 39-59 |
+| 6 | [Profile](#6-profile) | 61-66 |
+| 7 | [Plot](#7-plot) | 67-72 |
+| 8 | [Result and the `:run` subroutine](#8-result-and-the-run-subroutine) | 73-84 |
 
 ## 1. Header
 
-[Lines 1-10](../run_sweep.bat#L1-L10)
+[Lines 1-5](../run_sweep.bat#L1-L5)
 
-- `@echo off` hides the commands themselves. Lines starting with `rem` are comments.
+- `@echo off` hides the commands themselves.
 - `setlocal` keeps the script's variables from leaking into your terminal.
 - `cd /d "%~dp0"` moves to the script's folder, so relative paths always work.
 - The only option is `skip64`. Any other argument is ignored. `__inner` is used internally by group 2.
 
 ## 2. Logging
 
-[Lines 12-16](../run_sweep.bat#L12-L16)
+[Lines 7-9](../run_sweep.bat#L7-L9)
 
 The script runs itself a second time with `__inner`. PowerShell shows each output line on screen and writes it
 to `console.log` (UTF-8). `2>&1` includes error messages, and the exit code is passed back to the caller. The
@@ -41,21 +41,21 @@ script calls itself by file name, so a folder path containing `&` does not break
 
 ## 3. Setup
 
-[Lines 18-42](../run_sweep.bat#L18-L42). A failed check stops the script before anything is built.
+[Lines 11-31](../run_sweep.bat#L11-L31). A failed check stops the script before anything is built.
 
 | Item | Lines | Behavior |
 |---|---|---|
-| Variables | 20-22 | `BUILD` is the build folder, `EXE` is the program's path. `FAILED` stays empty unless a step fails |
-| Compiler | 25-32 | Needs the 64-bit compiler. Unless the prompt already has it, `vswhere` finds Visual Studio 2022 with C++ tools and `vcvars64.bat` loads it |
-| Python | 34-39 | Needs matplotlib. Uses the default `python`, otherwise `%USERPROFILE%\anaconda3\envs\zbuffer\python.exe`. Started with `call`, so a `python.bat` shim (pyenv-win) works too |
-| Meshes | 41-42 | `stanford-bunny.obj` and `xyzrgb_dragon.obj` are required. `dragon_vrip.ply` is optional |
+| Variables | 12-14 | `BUILD` is the build folder, `EXE` is the program's path. `FAILED` stays empty unless a step fails |
+| Compiler | 16-23 | Needs the 64-bit compiler. Unless the prompt already has it, `vswhere` finds Visual Studio 2022 with C++ tools and `vcvars64.bat` loads it |
+| Python | 25-29 | Needs matplotlib. Uses the default `python`, otherwise `%USERPROFILE%\anaconda3\envs\zbuffer\python.exe`. Started with `call`, so a `python.bat` shim (pyenv-win) works too |
+| Meshes | 31 | `stanford-bunny.obj` and `xyzrgb_dragon.obj` are required. `dragon_vrip.ply` is optional |
 
 The Stanford dragon is optional because the 870k-triangle synthetic sphere is about the same size and can stand
 in for it. Without the dragon, its three runs are skipped.
 
 ## 4. Build
 
-[Lines 44-51](../run_sweep.bat#L44-L51)
+[Lines 33-38](../run_sweep.bat#L33-L38)
 
 - CMake configures `build-nmake\` with `NMake Makefiles`, with the GPU code switched on. The script has its own
   folder, so a `build\` folder you made by hand is left alone.
@@ -66,18 +66,18 @@ in for it. Without the dragon, its three runs are skipped.
 
 ## 5. Sweep
 
-[Lines 53-68](../run_sweep.bat#L53-L68)
+[Lines 39-59](../run_sweep.bat#L39-L59)
 
 - Deletes the old `results.csv`, `results.png`, `v_compare.ncu-rep` and `v_compare.txt`. If one cannot be
   deleted, usually because it is open in another program, the script stops.
-- **Main loop (lines 58-65):** 640x480, 1280x720 and 1920x1080, each with the cubes, the 70k and 870k spheres,
+- **Main loop (lines 45-53):** 640x480, 1280x720 and 1920x1080, each with the cubes, the 70k and 870k spheres,
   and every mesh found. With all three meshes that is 18 runs.
-- **Overdraw sweep (lines 66-68):** 1, 4, 16 and 64 layers at 1920x1080. `skip64` leaves out 64 layers, for use
+- **Overdraw sweep (lines 55-59):** 1, 4, 16 and 64 layers at 1920x1080. `skip64` leaves out 64 layers, for use
   if it makes the screen flicker or resets the display driver.
 
 ## 6. Profile
 
-[Lines 70-80](../run_sweep.bat#L70-L80)
+[Lines 61-66](../run_sweep.bat#L61-L66)
 
 - Runs Nsight Compute on the 870k sphere at 1920x1080 and writes `v_compare.ncu-rep`.
 - Writes `v_compare.txt`, a text copy of the report, because the `.ncu-rep` file is binary. Each kernel has its
@@ -91,14 +91,14 @@ in for it. Without the dragon, its three runs are skipped.
 
 ## 7. Plot
 
-[Lines 82-86](../run_sweep.bat#L82-L86)
+[Lines 67-72](../run_sweep.bat#L67-L72)
 
 Turns `results.csv` into `results.png`. If the conda Python is used, its DLL folder is added to PATH first,
 because plotting crashes without it.
 
 ## 8. Result and the `:run` subroutine
 
-[Lines 88-98](../run_sweep.bat#L88-L98)
+[Lines 73-84](../run_sweep.bat#L73-L84)
 
 - Exits with code **0** if every step passed. Otherwise it exits with code **1**, and you can search
   `console.log` for `FAILED` to find the steps.

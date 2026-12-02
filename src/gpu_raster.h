@@ -1,8 +1,6 @@
-// gpu_raster.h
-// Plain C++ interface so main.cpp does not need CUDA headers.
 #pragma once
 
-#include <cstdint>
+#include <stdint.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -10,29 +8,38 @@
 #include "scene.h"
 
 struct GpuFrameTiming {
-    float totalMs = 0;    // clear + binning + rasterization + resolve, measured with CUDA events
-    float binMs = 0;      // V3 only: count + prefix sum + scatter
-    float rasterMs = 0;   // V1: depth pass + triangle index pass. V2/V3: the single pass
-    float resolveMs = 0;  // per-pixel shading from the winning triangle index
+    float total_ms = 0;
+    float bin_ms = 0;
+    float raster_ms = 0;
+    float resolve_ms = 0;
 };
 
-enum class GpuVersion { V1TwoPass = 1, V2PackedAtomic = 2, V3TileBinning = 3 };
+enum class GpuVersion {
+    V1_TWO_PASS = 1,
+    V2_PACKED_ATOMIC = 2,
+    V3_TILE_BINNING = 3
+};
 
 class GpuRasterizer {
 public:
-    GpuRasterizer(int width, int height);
+    GpuRasterizer(
+        int width,
+        int height
+    );
     ~GpuRasterizer();
     GpuRasterizer(const GpuRasterizer&) = delete;
     GpuRasterizer& operator=(const GpuRasterizer&) = delete;
-
-    std::string deviceDescription() const;
-    float uploadScene(const Scene& scene);  // returns host -> device milliseconds
-    // deviceImage: optional device pointer to width * height RGBA pixels, for example a mapped
-    // OpenGL pixel buffer. The resolve kernel then writes the frame there instead of into the
-    // internal image, so a later download() does not see that frame.
-    GpuFrameTiming render(GpuVersion version, uint32_t* deviceImage = nullptr);
-    float download(std::vector<uint32_t>& triangleIds, std::vector<uint32_t>& image);  // returns milliseconds
-    uint64_t lastTileListEntries() const;  // V3: total triangle references across all tiles
+    std::string device_description() const;
+    float upload_scene(const Scene& scene);
+    GpuFrameTiming render(
+        GpuVersion version,
+        uint32_t* device_image = nullptr
+    );
+    float download(
+        std::vector<uint32_t>& triangle_ids,
+        std::vector<uint32_t>& image
+    );
+    uint64_t last_tile_list_entries() const;
 
 private:
     struct Impl;
