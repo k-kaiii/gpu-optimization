@@ -19,10 +19,10 @@ pixel for pixel.
 
 | Member | Student ID | Contribution |
 |---|---|---|
-| Karun Tancharoen | 66070503407 | GPU code, report, and presentation slides |
-| Punyanuch Kajornchaikitti | 66070503438 | GPU code, running the benchmarks for the results, report, and presentation slides |
-| Peeradon Deewan | 66070503444 | CPU and GPU code, report, and presentation slides |
-| Sikantchaya Thepa | 66070503452 | CPU code, report, and presentation slides |
+| Karun Tancharoen | 66070503407 | GPU, report, and presentation slides |
+| Punyanuch Kajornchaikitti | 66070503438 | GPU, running the benchmarks for the results, report, and presentation slides |
+| Peeradon Deewan | 66070503444 | CPU and GPU, report, and presentation slides |
+| Sikantchaya Thepa | 66070503452 | CPU, report, and presentation slides |
 
 ## Hardware and software needed
 * An NVIDIA GPU with CUDA support. The default build targets `sm_86` (RTX 30 series, such as the RTX 3050
