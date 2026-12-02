@@ -102,15 +102,8 @@ zbuffer_bench --mesh meshes/stanford-bunny.obj     # .obj or ASCII .ply
 rasterization, and resolve. Host-device transfers are reported separately. The program also prints the CPU
 model and GPU name for the hardware table.
 
-## Why the GPU image matches the CPU exactly
-All five implementations call the same `sampleTriangle()` in `src/raster_common.h`. Vertices are snapped to
-fixed point (1/256 pixel) and edge functions use 64-bit integers, so coverage is the same on both processors.
-A top-left fill rule gives each pixel on a shared edge to exactly one triangle. The depth calculation avoids
-fused multiply-add (`__fmul_rn` / `__fadd_rn` on the device, `/fp:precise` on the host), because a fused
-multiply-add changes the low bits and flips ties. At equal depth, the lower triangle index wins.
-
 ## Live window (CUDA-OpenGL interop)
-An optional build shows the GPU image in a window. The resolve kernel writes straight into an OpenGL pixel
+A demo shows the GPU image in a window. The resolve kernel writes straight into an OpenGL pixel
 buffer, so the image never goes back to the CPU. CMake downloads GLFW 3.4 if it is not installed.
 ```bat
 cmake -S . -B build-window -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DZBUFFER_WINDOW=ON
